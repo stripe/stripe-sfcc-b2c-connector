@@ -19,8 +19,9 @@
     <input type="hidden" id="stripeCaptureMethod" value="${dw.system.Site.getCurrent().getCustomPreferenceValue('stripeChargeCapture') ? 'automatic' : 'manual'}" />
     <input type="hidden" id="stripeExpressCheckoutAppearance" value="${stripeExpressCheckoutAppearance}" />
     <input type="hidden" id="stripePaymentMethodsInBeta" value="${stripeHelper.getPaymentMethodsInBeta()}" />
-    <input type="hidden" id="stripe_order_amount" value="${stripeOrder ? stripeOrder.amount : 0}" />
+    <input type="hidden" id="stripe_order_amount" value="${(stripeOrder ? stripeOrder.amount : 0).toFixed(0)}" />
     <input type="hidden" id="stripe_order_currency" value="${stripeOrder && stripeOrder.currency ? stripeOrder.currency : session.currency.currencyCode}" />
+    <input type="hidden" id="stripe_amount_multiplier" value="${require('*/cartridge/scripts/stripe/helpers/currencyHelper').getStripeAmountMultiplier(stripeOrder && stripeOrder.currency ? stripeOrder.currency : session.currency.currencyCode).toFixed(0)}" />
 
     <isset name="displayExpressCheckout" value="false" scope="page" />
 

@@ -1,232 +1,68 @@
 /* eslint-env es6 */
-/* global session */
 
 'use strict';
 
 var server = require('server');
+var csrfProtection = require('*/cartridge/scripts/middleware/csrf');
 
 var page = module.superModule;
 server.extend(page);
 
-server.prepend('PlaceOrder', server.middleware.https, function (req, res, next) {
-    var stripeHelper = require('*/cartridge/scripts/stripe/helpers/stripeHelper');
-    if (!stripeHelper.isStripeEnabled()) {
-        return next();
+// CSRF checked here too: prepended middleware runs before the base route's own check
+server.prepend('SubmitPayment', server.middleware.https, csrfProtection.validateAjaxRequest, function (req, res, next) {
+    // Other processors remove only their own instruments; a leftover Stripe one would take over Place Order
+    var paymentMethodID = server.forms.getForm('billing').paymentMethod.value;
+    var currentBasket = require('dw/order/BasketMgr').getCurrentBasket();
+
+    if (currentBasket && paymentMethodID && !/^STRIPE_/i.test(paymentMethodID)) {
+        require('dw/system/Transaction').wrap(function () {
+            require('*/cartridge/scripts/stripe/helpers/checkoutHelper').removeStripePaymentInstruments(currentBasket);
+        });
     }
 
-    var BasketMgr = require('dw/order/BasketMgr');
-    var OrderMgr = require('dw/order/OrderMgr');
-    var Resource = require('dw/web/Resource');
-    var Transaction = require('dw/system/Transaction');
-    var URLUtils = require('dw/web/URLUtils');
-    var basketCalculationHelpers = require('*/cartridge/scripts/helpers/basketCalculationHelpers');
-    var hooksHelper = require('*/cartridge/scripts/helpers/hooks');
-    var COHelpers = require('*/cartridge/scripts/checkout/checkoutHelpers');
-    var validationHelpers = require('*/cartridge/scripts/helpers/basketValidationHelpers');
-    var collections = require('*/cartridge/scripts/util/collections');
+    return next();
+});
+
+/**
+ * Checks whether base checkout would authorize a basket instrument through the Stripe processor.
+ * @param {dw.order.Basket} basket - Current basket
+ * @returns {boolean} - True if the basket has a Stripe payment instrument
+ */
+function hasStripeInstrument(basket) {
+    if (require('*/cartridge/scripts/stripe/helpers/checkoutHelper').getStripePaymentInstrument(basket)) {
+        return true;
+    }
+
+    // Methods not named STRIPE_* (e.g. a legacy BANK_TRANSFER) can still use the Stripe processor
     var PaymentMgr = require('dw/order/PaymentMgr');
-    var isStripe = false;
-    var currentBasket = BasketMgr.getCurrentBasket();
+    return basket.paymentInstruments.toArray().some(function (paymentInstrument) {
+        var paymentMethod = PaymentMgr.getPaymentMethod(paymentInstrument.paymentMethod);
+        return !!(paymentMethod && paymentMethod.paymentProcessor && paymentMethod.paymentProcessor.ID === 'STRIPE_APM');
+    });
+}
 
-    if (!currentBasket) {
-        res.json({
-            error: true,
-            cartError: true,
-            fieldErrors: [],
-            serverErrors: [],
-            redirectUrl: URLUtils.url('Cart-Show').toString()
-        });
+server.prepend('PlaceOrder', server.middleware.https, function (req, res, next) {
+    // Also when Stripe is disabled: base PlaceOrder would authorize the instrument without any payment
+    var currentBasket = require('dw/order/BasketMgr').getCurrentBasket();
+    if (!currentBasket || !hasStripeInstrument(currentBasket)) {
         return next();
     }
 
-    collections.forEach(currentBasket.getPaymentInstruments(), function (paymentInstrument) {
-        var paymentProcessor = PaymentMgr.getPaymentMethod(paymentInstrument.getPaymentMethod()).getPaymentProcessor();
+    var Resource = require('dw/web/Resource');
 
-        if (paymentProcessor.ID === 'STRIPE_APM') {
-            isStripe = true;
-        }
-    });
-
-    if (!isStripe) {
-        return next();
-    }
-
-    var validatedProducts = validationHelpers.validateProducts(currentBasket);
-    if (validatedProducts.error) {
-        res.json({
-            error: true,
-            cartError: true,
-            fieldErrors: [],
-            serverErrors: [],
-            redirectUrl: URLUtils.url('Cart-Show').toString()
-        });
-        this.emit('route:Complete', req, res);
-        return null;
-    }
-
-    if (req.session.privacyCache.get('fraudDetectionStatus')) {
-        res.json({
-            error: true,
-            cartError: true,
-            redirectUrl: URLUtils.url('Error-ErrorCode', 'err', '01').toString(),
-            errorMessage: Resource.msg('error.technical', 'checkout', null)
-        });
-
-        this.emit('route:Complete', req, res);
-        return null;
-    }
-
-    var validationOrderStatus = hooksHelper('app.validate.order', 'validateOrder', currentBasket, require('*/cartridge/scripts/hooks/validateOrder').validateOrder);
-    if (validationOrderStatus.error) {
-        res.json({
-            error: true,
-            errorMessage: validationOrderStatus.message
-        });
-        this.emit('route:Complete', req, res);
-        return null;
-    }
-
-    // Check to make sure there is a shipping address
-    if (currentBasket.defaultShipment.shippingAddress === null) {
-        res.json({
-            error: true,
-            errorStage: {
-                stage: 'shipping',
-                step: 'address'
-            },
-            errorMessage: Resource.msg('error.no.shipping.address', 'checkout', null)
-        });
-        this.emit('route:Complete', req, res);
-        return null;
-    }
-
-    // Check to make sure billing address exists
-    if (!currentBasket.billingAddress) {
-        res.json({
-            error: true,
-            errorStage: {
-                stage: 'payment',
-                step: 'billingAddress'
-            },
-            errorMessage: Resource.msg('error.no.billing.address', 'checkout', null)
-        });
-        this.emit('route:Complete', req, res);
-        return null;
-    }
-
-    // Calculate the basket
-    Transaction.wrap(function () {
-        basketCalculationHelpers.calculateTotals(currentBasket);
-    });
-
-    // Re-validates existing payment instruments
-    var validPayment = COHelpers.validatePayment(req, currentBasket);
-    if (validPayment.error) {
-        res.json({
-            error: true,
-            errorStage: {
-                stage: 'payment',
-                step: 'paymentInstrument'
-            },
-            errorMessage: Resource.msg('error.payment.not.valid', 'checkout', null)
-        });
-        this.emit('route:Complete', req, res);
-        return null;
-    }
-
-    // Re-calculate the payments.
-    var calculatedPaymentTransactionTotal = COHelpers.calculatePaymentTransaction(currentBasket);
-    if (calculatedPaymentTransactionTotal.error) {
-        res.json({
-            error: true,
-            errorMessage: Resource.msg('error.technical', 'checkout', null)
-        });
-        this.emit('route:Complete', req, res);
-        return null;
-    }
-
-    // Stripe changes BEGIN
-    const stripeCheckoutHelper = require('*/cartridge/scripts/stripe/helpers/checkoutHelper');
-    if (currentBasket.custom.stripePaymentIntentID && !stripeCheckoutHelper.isBasketPaymentIntentValid()) {
-        // detach the associated payment intent id from the basket
-        Transaction.wrap(function () {
-            currentBasket.custom.stripePaymentIntentID = '';
-        });
-
-        res.json({
-            error: true,
-            cartError: true,
-            fieldErrors: [],
-            serverErrors: [],
-            redirectUrl: URLUtils.url('Cart-Show').toString(),
-            errorMessage: Resource.msg('error.payment.not.valid', 'checkout', null)
-        });
-        this.emit('route:Complete', req, res);
-        return null;
-    }
-
-    var order = stripeCheckoutHelper.createOrder(currentBasket);
-    // Stripe changes END
-
-    if (!order) {
-        res.json({
-            error: true,
-            errorMessage: Resource.msg('error.technical', 'checkout', null)
-        });
-        this.emit('route:Complete', req, res);
-        return null;
-    }
-
-    session.privacy.stripeOrderNumber = order.orderNo;
-
-    // Handles payment authorization
-    var handlePaymentResult = COHelpers.handlePayments(order, order.orderNo);
-    if (handlePaymentResult.error) {
-        res.json({
-            error: true,
-            errorMessage: Resource.msg('error.technical', 'checkout', null)
-        });
-        this.emit('route:Complete', req, res);
-        return null;
-    }
-
-    var fraudDetectionStatus = hooksHelper('app.fraud.detection', 'fraudDetection', currentBasket, require('*/cartridge/scripts/hooks/fraudDetection').fraudDetection);
-    if (fraudDetectionStatus.status === 'fail') {
-        Transaction.wrap(function () {
-            order.addNote('Order Failed Reason', 'fraudDetectionStatus.status === fail');
-            OrderMgr.failOrder(order, true);
-        });
-
-        // fraud detection failed
-        req.session.privacyCache.set('fraudDetectionStatus', true);
-
-        res.json({
-            error: true,
-            cartError: true,
-            redirectUrl: URLUtils.url('Error-ErrorCode', 'err', fraudDetectionStatus.errorCode).toString(),
-            errorMessage: Resource.msg('error.technical', 'checkout', null)
-        });
-
-        this.emit('route:Complete', req, res);
-        return null;
-    }
-
-    if (stripeCheckoutHelper.isAPMOrder(order)) {
-        Transaction.begin();
-        stripeCheckoutHelper.createStripePaymentInstrument(order, 'STRIPE_PAYMENT_ELEMENT', {});
-        Transaction.commit();
-    }
-
+    // Stripe payments are submitted to StripePaymentsAPM-PaymentElementSubmitOrder, which
+    // creates the payment and checks the Checkout Session. An order created here has neither.
+    // Reaching this means the client lost the selected method: send the shopper back to the payment step.
     res.json({
-        error: false,
-        orderID: order.orderNo,
-        orderToken: order.orderToken,
-        continueUrl: URLUtils.url('Order-Confirm').toString()
+        error: true,
+        errorStage: {
+            stage: 'payment',
+            step: 'paymentInstrument'
+        },
+        errorMessage: Resource.msg('error.payment.not.valid', 'checkout', null)
     });
-
     this.emit('route:Complete', req, res);
     return null;
-    // Stripe changes END
 });
 
 module.exports = server.exports();

@@ -2,6 +2,7 @@
 
 var baseDetail = require('base/product/detail');
 var stripeConfig = require('./stripe/config');
+var helpers = require('./helpers');
 var baseConfig = stripeConfig.get('base');
 var expressCheckoutConfig = stripeConfig.get('expressCheckout');
 var stripeOptions = {};
@@ -30,7 +31,8 @@ function getAmountToDisplay(product, shippingCost) {
     if ($('#express-checkout-element').hasClass('isProductPage')) {
         var shippingAmount = shippingCost || 0;
         var quantitySelected = parseInt($('button.add-to-cart').closest('.product-detail').find('.quantity-select').val(), 10);
-        var productTotalPrice = !product ? $('#express-checkout-element').data('product-price') * 100 : product.price.sales.value * 100;
+        var price = !product ? $('#express-checkout-element').data('product-price') : product.price.sales.value;
+        var productTotalPrice = Math.round(price * (expressCheckoutConfig.order.amountMultiplier || 100));
 
         return productTotalPrice * quantitySelected + shippingAmount;
     }
@@ -215,9 +217,7 @@ function initStripeCheckoutExpress() {
                 method: 'POST',
                 data: payloadData,
                 success: function (data) {
-                    window.localStorage.setItem('stripe_pe_continueurl', data.continueUrl);
-                    window.localStorage.setItem('stripe_pe_orderid', data.orderID);
-                    window.localStorage.setItem('stripe_pe_ordertoken', data.orderToken);
+                    helpers.storeOrderDetails(data);
                     stripe.confirmPayment({
                         elements: elements,
                         clientSecret: data.clientSecret,

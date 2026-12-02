@@ -21,24 +21,19 @@ exports.getApiKey = function () {
  * Uses the currency's default fraction digits so zero-decimal currencies
  * (JPY, KRW, VND, XOF, XPF) are not incorrectly multiplied by 100. Mirrors the
  * conversion already used at checkout time in int_stripe_core.
+ * ISK and UGX use two-decimal Stripe amounts (see currencyHelper).
  *
  * @param {string|number} displayAmount amount entered by the BM operator
  * @param {string} currencyCode ISO currency code of the order
  * @returns {number|null} amount in minor units, or null when the input is not a positive number
  */
 exports.toStripeMinorUnits = function (displayAmount, currencyCode) {
-    var Currency = require('dw/util/Currency');
-
     var numericAmount = Number(displayAmount);
     if (isNaN(numericAmount) || numericAmount <= 0) { // eslint-disable-line no-restricted-globals
         return null;
     }
 
-    var currency = Currency.getCurrency(currencyCode);
-    var fractionDigits = currency ? currency.getDefaultFractionDigits() : 2;
-    var multiplier = Math.pow(10, fractionDigits);
-
-    return Math.round(numericAmount * multiplier);
+    return require('*/cartridge/scripts/stripe/helpers/currencyHelper').toStripeAmount(numericAmount, currencyCode);
 };
 
 /**

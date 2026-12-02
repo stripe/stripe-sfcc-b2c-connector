@@ -36,13 +36,27 @@ function getProductData() {
 }
 
 /**
+ * Appends URL-encoded parameters to serialized form data.
+ * @param {string} formData - Serialized form data, may be empty
+ * @param {Object} params - Parameters to append
+ * @returns {string} - Request data
+ */
+function appendParams(formData, params) {
+    var encoded = $.param(params);
+    return formData ? formData + '&' + encoded : encoded;
+}
+
+/**
  * Estimtes The amount to be displayed when initialising the ECE
  * @param {Object} product - Product Data
  * @returns {number} The initial estimated basket value
  */
 function getAmountToDisplay(product) {
     if ($('#express-checkout-element').hasClass('isProductPage')) {
-        return !product ? document.getElementById('stripeProductPrice').value * 100 : product.price.sales.value * 100;
+        var price = !product ? document.getElementById('stripeProductPrice').value : product.price.sales.value;
+        var multiplierInput = document.getElementById('stripe_amount_multiplier'); // template overrides may lack it
+        var multiplier = (multiplierInput && parseInt(multiplierInput.value, 10)) || 100;
+        return Math.round(price * multiplier);
     }
 
     var basketValue = parseInt(document.getElementById('stripe_order_amount').value, 10);
@@ -110,9 +124,7 @@ function initStripeCheckoutExpress() {
         });
 
         expressCheckoutElement.on('shippingratechange', function (event) {
-            var bodyData = getProductData();
-
-            bodyData.selectedShippingRateId = event.shippingRate.id;
+            var bodyData = appendParams(getProductData(), { selectedShippingRateId: event.shippingRate.id });
 
             $.ajax({
                 url: $('#stripe_get_shipping_options').val(),
@@ -131,14 +143,16 @@ function initStripeCheckoutExpress() {
         expressCheckoutElement.on('confirm', function (event) {
             var stripeReturnURLInput = $('#stripe_return_url');
             var stripeReturnURL = stripeReturnURLInput.val();
-            var payloadData = getProductData();
-            payloadData += '&billingAddress=' + JSON.stringify(event.billingDetails.address) +
-                '&shippingAddress=' +  JSON.stringify(event.shippingAddress.address) +
-                '&csrf_token=' + $('[name="csrf_token"]').val() +
-                '&billingName=' + event.billingDetails.name +
-                '&shippingName=' + event.shippingAddress.name +
-                '&email=' + event.billingDetails.email+
-                '&phone=' + event.billingDetails.phone;
+            var payloadData = appendParams(getProductData(), {
+                billingAddress: JSON.stringify(event.billingDetails.address),
+                shippingAddress: JSON.stringify(event.shippingAddress.address),
+                csrf_token: $('[name="csrf_token"]').val(),
+                billingName: event.billingDetails.name,
+                shippingName: event.shippingAddress.name,
+                email: event.billingDetails.email,
+                phone: event.billingDetails.phone,
+                selectedShippingRateId: event.shippingRate && event.shippingRate.id
+            });
 
             elements.submit().then(function (result) {
                 if (result.error) {
@@ -149,9 +163,14 @@ function initStripeCheckoutExpress() {
                     method: 'POST',
                     data: payloadData,
                     success: function (data) {
-                        window.localStorage.setItem('stripe_pe_continueurl', data.continueUrl);
-                        window.localStorage.setItem('stripe_pe_orderid', data.orderID);
-                        window.localStorage.setItem('stripe_pe_ordertoken', data.orderToken);
+                        // The order already exists: blocked storage must not stop the payment
+                        try {
+                            window.localStorage.setItem('stripe_pe_continueurl', data.continueUrl);
+                            window.localStorage.setItem('stripe_pe_orderid', data.orderID);
+                            window.localStorage.setItem('stripe_pe_ordertoken', data.orderToken);
+                        } catch (e) {
+                            // Storage blocked
+                        }
                         stripe.confirmPayment({
                             elements: elements,
                             clientSecret: data.clientSecret,

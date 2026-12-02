@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 24.1.2
+* Checkout Sessions: the webhook job also checks the Checkout Session amount against the order total 
+* ISK and UGX amounts are sent to Stripe as two-decimal values (x100), as Stripe requires; they were 100x too small. Applies to checkout, BM refunds / captures and 'charge.refunded' order notes
+* Express Checkout on the product page shows the right amount for zero-decimal currencies (it was multiplied by 100)
+* Stripe amounts are computed in one place ('checkoutHelper.getStripeAmount', new 'currencyHelper.js'). Customizations that convert amounts themselves should use these helpers
+* Business Manager: the cartridge path must include 'int_stripe_core' ('bm_stripe:int_stripe_core:bm_app_storefront_base')
+* SFRA: 'CheckoutServices-PlaceOrder' rejects baskets that hold a Stripe payment instrument (they go through 'StripePaymentsAPM-PaymentElementSubmitOrder'). 'CheckoutServices-SubmitPayment' removes Stripe payment instruments when another payment method is submitted
+* Express Checkout uses the shipping and billing address chosen in the wallet, even when the basket already has one
+* SiteGenesis Express Checkout: guest checkout, shipping rate changes and addresses with special characters now work
+* MGA amounts are sent to Stripe as zero-decimal values. 'charge.refunded' order notes record each refund's own amount
+
 ## 24.1.1
 * Webhooks: charge.refunded amounts (order note and invoice refund transaction) are converted using the currency's decimal digits instead of assuming 2
 

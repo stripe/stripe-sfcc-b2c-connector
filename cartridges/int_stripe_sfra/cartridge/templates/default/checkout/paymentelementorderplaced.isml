@@ -5,11 +5,22 @@
 
 <body>
     <script type="text/javascript">
-        var continueUrl = window.localStorage.getItem('stripe_pe_continueurl');
-        var orderId = window.localStorage.getItem('stripe_pe_orderid');
-        var orderToken = window.localStorage.getItem('stripe_pe_ordertoken');
+        var continueUrl = null;
+        var orderId = null;
+        var orderToken = null;
 
-        if (continueUrl && orderId && orderToken) {    
+        try {
+            continueUrl = window.localStorage.getItem('stripe_pe_continueurl');
+            orderId = window.localStorage.getItem('stripe_pe_orderid');
+            orderToken = window.localStorage.getItem('stripe_pe_ordertoken');
+        } catch (e) {
+            // Storage blocked: the order details were not kept
+        }
+
+        if (!continueUrl || !orderId || !orderToken) {
+            // The order is still placed by the webhook job; the confirmation e-mail follows
+            window.location.replace('${URLUtils.url('Home-Show')}');
+        } else {
             var form = document.createElement("form");
             form.style.display = "none";
 
