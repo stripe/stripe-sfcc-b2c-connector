@@ -7,23 +7,50 @@ var stripeConfig = require('./stripe/config');
 
 var CHECKOUT_ERROR_STORAGE_KEY = 'stripe_checkout_error';
 
+// Order details of this page, used when localStorage is blocked
+var pageOrderDetails = {};
+
+/**
+ * Reads a localStorage value, or null when storage is blocked.
+ * @param {string} key - Storage key
+ * @returns {string|null} - Stored value
+ */
+function readStorage(key) {
+    try {
+        return window.localStorage.getItem(key);
+    } catch (e) {
+        return null;
+    }
+}
+
 /**
  * Stores the order details read by redirectToCheckoutSummaryPage.
- * @param {Object} data - PaymentElementSubmitOrder response
+ * @param {Object} data - PaymentElementSubmitOrder or StripeQuickCheckout response
  */
 function storeOrderDetails(data) {
-    window.localStorage.setItem('stripe_pe_continueurl', data.continueUrl || '');
-    window.localStorage.setItem('stripe_pe_orderid', data.orderID || '');
-    window.localStorage.setItem('stripe_pe_ordertoken', data.orderToken || '');
+    pageOrderDetails = {
+        continueUrl: data.continueUrl || '',
+        orderId: data.orderID || '',
+        orderToken: data.orderToken || ''
+    };
+
+    // The order already exists: blocked storage must not stop the payment from being confirmed
+    try {
+        window.localStorage.setItem('stripe_pe_continueurl', pageOrderDetails.continueUrl);
+        window.localStorage.setItem('stripe_pe_orderid', pageOrderDetails.orderId);
+        window.localStorage.setItem('stripe_pe_ordertoken', pageOrderDetails.orderToken);
+    } catch (e) {
+        // Kept in pageOrderDetails for this page
+    }
 }
 
 /**
  * Posts the stored order details to the order confirmation page.
  */
 function redirectToCheckoutSummaryPage() {
-    var continueUrl = window.localStorage.getItem('stripe_pe_continueurl');
-    var orderId = window.localStorage.getItem('stripe_pe_orderid');
-    var orderToken = window.localStorage.getItem('stripe_pe_ordertoken');
+    var continueUrl = pageOrderDetails.continueUrl || readStorage('stripe_pe_continueurl');
+    var orderId = pageOrderDetails.orderId || readStorage('stripe_pe_orderid');
+    var orderToken = pageOrderDetails.orderToken || readStorage('stripe_pe_ordertoken');
 
     if (continueUrl && orderId && orderToken) {
         var form = document.createElement('form');

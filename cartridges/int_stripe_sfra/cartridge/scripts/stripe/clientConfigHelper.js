@@ -39,8 +39,11 @@ function getCheckoutConfig(basket) {
     var Site = require('dw/system/Site').getCurrent();
     var stripeCheckoutHelper = require('*/cartridge/scripts/stripe/helpers/checkoutHelper');
     var stripeOrder = stripeCheckoutHelper.getStripeOrderDetails(basket);
+    var stripePaymentInstrument = stripeCheckoutHelper.getStripePaymentInstrument(basket);
 
     return {
+        // Stripe payment method saved on the basket, so place order works after a page reload
+        selectedPaymentMethod: stripePaymentInstrument ? stripePaymentInstrument.paymentMethod : '',
         urls: {
             paymentElementOptions: URLUtils.https('StripePaymentsAPM-GetPaymentElementOptions').toString(),
             bankTransferElementOptions: URLUtils.https('StripePaymentsAPM-GetBankTransferElementOptions').toString(),
@@ -97,6 +100,9 @@ function getExpressCheckoutConfig(basket) {
             currency: session.currency.currencyCode
         };
     }
+
+    // Converts product page prices to Stripe amounts
+    returnObj.order.amountMultiplier = require('*/cartridge/scripts/stripe/helpers/currencyHelper').getStripeAmountMultiplier(returnObj.order.currency);
 
     return returnObj;
 }

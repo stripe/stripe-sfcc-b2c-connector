@@ -15,6 +15,23 @@ var COHelpers = require('*/cartridge/scripts/checkout/checkoutHelpers');
 var checkoutHelper = require('*/cartridge/scripts/stripe/helpers/checkoutHelper');
 
 /**
+ * Fails the order when the app.post.auth hook returned an error.
+ * @param {Object} postAuthResult - Hook result
+ * @param {dw.order.Order} order - Order created for the basket
+ */
+function failOrderOnPostAuthError(postAuthResult, order) {
+    // Already failed when authorization failed, or by the hook itself
+    if (!postAuthResult.error || order.status.value !== require('dw/order/Order').ORDER_STATUS_CREATED) {
+        return;
+    }
+
+    Transaction.wrap(function () {
+        order.addNote('Order Failed Reason', 'app.post.auth hook returned an error');
+        require('dw/order/OrderMgr').failOrder(order, true);
+    });
+}
+
+/**
  * An entry point to handle returns from alternative payment methods.
  */
 
@@ -285,11 +302,21 @@ server.post('PaymentElementSubmitOrder', csrfProtection.validateAjaxRequest, fun
         return next();
     }
     var currentBasket = basketValidationResult.currentBasket;
+    var basketStripePaymentInstrument = checkoutHelper.getStripePaymentInstrument(currentBasket);
+
+    // Another method was submitted meanwhile (e.g. in another tab): stop before an order is created and authorized
+    if (!basketStripePaymentInstrument
+        || (basketStripePaymentInstrument.paymentMethod !== 'STRIPE_PAYMENT_ELEMENT' && basketStripePaymentInstrument.paymentMethod !== 'STRIPE_BANK_TRANSFER')) {
+        res.json({
+            error: true,
+            errorMessage: Resource.msg('error.payment.not.valid', 'checkout', null)
+        });
+        return next();
+    }
 
     // The browser must confirm the Checkout Session that is checked and linked to the order below
-    var basketStripePaymentInstrument = checkoutHelper.getStripePaymentInstrument(currentBasket);
     if (dw.system.Site.getCurrent().getCustomPreferenceValue('stripeUseCheckoutSessions')
-        && basketStripePaymentInstrument && basketStripePaymentInstrument.paymentMethod === 'STRIPE_PAYMENT_ELEMENT'
+        && basketStripePaymentInstrument.paymentMethod === 'STRIPE_PAYMENT_ELEMENT'
         && req.form.checkoutSessionId !== currentBasket.custom.stripeCheckoutSessionID) {
         res.json({
             error: true,
@@ -320,6 +347,7 @@ server.post('PaymentElementSubmitOrder', csrfProtection.validateAjaxRequest, fun
     };
     var postAuthCustomizations = hooksHelper('app.post.auth', 'postAuthorization', handlePaymentResult, order, options, require('*/cartridge/scripts/hooks/postAuthorizationHandling').postAuthorization);
     if (postAuthCustomizations && Object.prototype.hasOwnProperty.call(postAuthCustomizations, 'error')) {
+        failOrderOnPostAuthError(postAuthCustomizations, order);
         res.json(postAuthCustomizations);
         stripePaymentsHelper.LogStripeErrorMessage('StripePayments.PaymentElementSubmitOrder Create SFCC Order: Error on postAuthCustomizations');
         return next();
@@ -448,20 +476,10 @@ server.post('PaymentElementSubmitOrder', csrfProtection.validateAjaxRequest, fun
         paymentIntent = idempotencyHelper.callWithRetry(function () {
             return stripeService.paymentIntents.create(paymentIntentPayload, paymentIntentIdempotencyKey);
         }, paymentIntentIdempotencyKey);
-        var paymentTransaction = stripePaymentInstrument.paymentTransaction;
+
+        checkoutHelper.linkPaymentIntentToOrder(order, paymentIntent, stripePaymentInstrument);
 
         Transaction.wrap(function () {
-            order.custom.stripePaymentIntentID = paymentIntent.id;
-            order.custom.stripePaymentSourceID = '';
-
-            if (paymentIntent.charges && paymentIntent.charges.data && paymentIntent.charges.data.length > 0 && paymentIntent.charges.data[0].outcome) {
-                order.custom.stripeRiskLevel = paymentIntent.charges.data[0].outcome.risk_level;
-                order.custom.stripeRiskScore = paymentIntent.charges.data[0].outcome.risk_score;
-            }
-
-            paymentTransaction.setTransactionID(paymentIntent.id);
-            paymentTransaction.setType(stripeChargeCapture ? dw.order.PaymentTransaction.TYPE_CAPTURE : dw.order.PaymentTransaction.TYPE_AUTH);
-
             if (paymentIntent.payment_method && typeof paymentIntent.payment_method === 'object') {
                 checkoutHelper.savePaymentMethodDetails(stripePaymentInstrument, paymentIntent.payment_method,
                     paymentIntent.payment_method.billing_details && paymentIntent.payment_method.billing_details.name);
@@ -502,7 +520,6 @@ server.post('StripeQuickCheckout', csrfProtection.validateAjaxRequest, function 
     var basketCalculationHelpers = require('*/cartridge/scripts/helpers/basketCalculationHelpers');
     var hooksHelper = require('*/cartridge/scripts/helpers/hooks');
     var validationHelpers = require('*/cartridge/scripts/helpers/basketValidationHelpers');
-    var Money = require('dw/value/Money');
     var cartHelper = require('*/cartridge/scripts/cart/cartHelpers');
 
     session.privacy.stripeOrderNumber = null;
@@ -585,30 +602,26 @@ server.post('StripeQuickCheckout', csrfProtection.validateAjaxRequest, function 
     var selectedShippingRateId = req.form.selectedShippingRateId;
     var shipment = currentBasket.defaultShipment;
 
-    // Check to make sure there is a shipping address
-    if (currentBasket.defaultShipment.shippingAddress === null) {
-        Transaction.wrap(function () {
-            var shippingAddress = shipment.shippingAddress;
-            if (shippingAddress === null) {
-                shippingAddress = shipment.createShippingAddress();
-            }
+    // The address confirmed in the wallet replaces one already on the basket
+    Transaction.wrap(function () {
+        var shippingAddress = shipment.shippingAddress;
+        if (shippingAddress === null) {
+            shippingAddress = shipment.createShippingAddress();
+        }
 
-            shippingAddress.setFirstName(shippingFirstName);
-            shippingAddress.setLastName(shippingLastname);
-            shippingAddress.setAddress1(stripeShippingAddress.line1);
-            shippingAddress.setAddress2(stripeShippingAddress.line2);
-            shippingAddress.setCity(stripeShippingAddress.city);
-            shippingAddress.setPostalCode(stripeShippingAddress.postal_code);
-            shippingAddress.setCountryCode(stripeShippingAddress.country);
+        shippingAddress.setFirstName(shippingFirstName);
+        shippingAddress.setLastName(shippingLastname);
+        shippingAddress.setAddress1(stripeShippingAddress.line1);
+        shippingAddress.setAddress2(stripeShippingAddress.line2);
+        shippingAddress.setCity(stripeShippingAddress.city);
+        shippingAddress.setPostalCode(stripeShippingAddress.postal_code);
+        shippingAddress.setCountryCode(stripeShippingAddress.country);
+        shippingAddress.setStateCode(stripeShippingAddress.state || null);
 
-            if (!empty(stripeShippingAddress.state)) {
-                shippingAddress.setStateCode(stripeShippingAddress.state);
-            }
-            if (!shippingAddress.phone) {
-                shippingAddress.setPhone(req.form.phone);
-            }
-        });
-    }
+        if (req.form.phone) {
+            shippingAddress.setPhone(req.form.phone);
+        }
+    });
 
     Transaction.wrap(function() {
         var shipmentShippingModel = dw.order.ShippingMgr.getShipmentShippingModel(shipment);
@@ -623,31 +636,27 @@ server.post('StripeQuickCheckout', csrfProtection.validateAjaxRequest, function 
     var billingName = req.form.billingName.split(' ');
     var billingFirstName = billingName[0];
     var billingLastName = billingName[1];
-    // Check to make sure billing address exists
-    if (!currentBasket.billingAddress) {
-        var billingAddress = currentBasket.billingAddress;
+    // The wallet's billing details replace a billing address already on the basket
+    var billingAddress = currentBasket.billingAddress;
 
-        Transaction.wrap(function () {
-            if (!billingAddress) {
-                billingAddress = currentBasket.createBillingAddress();
-            }
+    Transaction.wrap(function () {
+        if (!billingAddress) {
+            billingAddress = currentBasket.createBillingAddress();
+        }
 
-            billingAddress.setFirstName(billingFirstName);
-            billingAddress.setLastName(billingLastName);
-            billingAddress.setAddress1(stripeBillingAddress.line1);
-            billingAddress.setAddress2(stripeBillingAddress.line2);
-            billingAddress.setCity(stripeBillingAddress.city);
-            billingAddress.setPostalCode(stripeBillingAddress.postal_code);
+        billingAddress.setFirstName(billingFirstName);
+        billingAddress.setLastName(billingLastName);
+        billingAddress.setAddress1(stripeBillingAddress.line1);
+        billingAddress.setAddress2(stripeBillingAddress.line2);
+        billingAddress.setCity(stripeBillingAddress.city);
+        billingAddress.setPostalCode(stripeBillingAddress.postal_code);
+        billingAddress.setStateCode(stripeBillingAddress.state || null);
+        billingAddress.setCountryCode(stripeBillingAddress.country);
 
-            if (!empty(stripeBillingAddress.state)) {
-                billingAddress.setStateCode(stripeBillingAddress.state);
-            }
-            billingAddress.setCountryCode(stripeBillingAddress.country);
-            if (!billingAddress.phone) {
-                billingAddress.setPhone(req.form.phone);
-            }
-        });
-    }
+        if (req.form.phone) {
+            billingAddress.setPhone(req.form.phone);
+        }
+    });
 
     Transaction.wrap(function () {
         if (req.currentCustomer.authenticated && req.currentCustomer.registered) {
@@ -726,6 +735,7 @@ server.post('StripeQuickCheckout', csrfProtection.validateAjaxRequest, function 
     };
     var postAuthCustomizations = hooksHelper('app.post.auth', 'postAuthorization', handlePaymentResult, order, options, require('*/cartridge/scripts/hooks/postAuthorizationHandling').postAuthorization);
     if (postAuthCustomizations && Object.prototype.hasOwnProperty.call(postAuthCustomizations, 'error')) {
+        failOrderOnPostAuthError(postAuthCustomizations, order);
         res.json(postAuthCustomizations);
         stripePaymentsHelper.LogStripeErrorMessage('StripePayments.PaymentElementSubmitOrder Create SFCC Order: Error on postAuthCustomizations');
         return next();
@@ -774,6 +784,7 @@ server.post('StripeQuickCheckout', csrfProtection.validateAjaxRequest, function 
         stripePaymentsHelper.LogStripeErrorMessage('StripePayments.PaymentElementSubmitOrder Create Payment Intent: Error on paymentMethod is CREDIT_CARD check');
         Transaction.wrap(function () {
             order.addNote('Stripe Error', 'Try to process Order as STRIPE_PAYMENT_ELEMENT for a different payment method');
+            OrderMgr.failOrder(order, true);
         });
         return next();
     }
@@ -788,25 +799,7 @@ server.post('StripeQuickCheckout', csrfProtection.validateAjaxRequest, function 
 
     try {
         var orderCurrencyCode = order.getCurrencyCode();
-        var orderTotal = order.getTotalGrossPrice();
-
-        var orderCurency = dw.util.Currency.getCurrency(orderCurrencyCode);
-        var multiplier = Math.pow(10, orderCurency.getDefaultFractionDigits());
-
-        // Iterates over the list of gift certificate payment instruments
-        // and updates the total redemption amount.
-        var gcPaymentInstrs = order.getGiftCertificatePaymentInstruments().iterator();
-        var orderPI = null;
-        var giftCertTotal = new Money(0.0, order.getCurrencyCode());
-
-        while (gcPaymentInstrs.hasNext()) {
-            orderPI = gcPaymentInstrs.next();
-            giftCertTotal = giftCertTotal.add(orderPI.getPaymentTransaction().getAmount());
-        }
-
-        var totalAmount = orderTotal.subtract(giftCertTotal);
-
-        var amount = Math.round(totalAmount.getValue() * multiplier);
+        var amount = checkoutHelper.getStripeAmount(order);
 
         shipment = order.getDefaultShipment();
         var shippingAddress = shipment.getShippingAddress();
@@ -864,19 +857,7 @@ server.post('StripeQuickCheckout', csrfProtection.validateAjaxRequest, function 
         var paymentIntent = idempotencyHelper.callWithRetry(function () {
             return stripeService.paymentIntents.create(createPaymentIntentPayload, paymentIntentIdempotencyKey);
         }, paymentIntentIdempotencyKey);
-        var paymentTransaction = stripePaymentInstrument.paymentTransaction;
-        Transaction.wrap(function () {
-            order.custom.stripePaymentIntentID = paymentIntent.id;
-            order.custom.stripePaymentSourceID = '';
-
-            if (paymentIntent.charges && paymentIntent.charges.data && paymentIntent.charges.data.length > 0 && paymentIntent.charges.data[0].outcome) {
-                order.custom.stripeRiskLevel = paymentIntent.charges.data[0].outcome.risk_level;
-                order.custom.stripeRiskScore = paymentIntent.charges.data[0].outcome.risk_score;
-            }
-
-            paymentTransaction.setTransactionID(paymentIntent.id);
-            paymentTransaction.setType(stripeChargeCapture ? dw.order.PaymentTransaction.TYPE_CAPTURE : dw.order.PaymentTransaction.TYPE_AUTH);
-        });
+        checkoutHelper.linkPaymentIntentToOrder(order, paymentIntent, stripePaymentInstrument);
 
         responsePayload.clientSecret = paymentIntent.client_secret;
     } catch (e) {

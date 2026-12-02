@@ -1,11 +1,10 @@
-/* global dw */
-
 'use strict';
 
 var base = module.superModule;
 
 /**
- * Accepts a total object and formats the value
+ * Accepts a total object and formats the value.
+ * Kept for storefront overrides; the cartridge itself charges checkoutHelper.getStripeAmount.
  * @param {dw.value.Money} total - Total price of the cart
  * @returns {integer} the formatted money value
  */
@@ -14,10 +13,7 @@ function getTotalsValue(total) {
         return 0;
     }
 
-    var currentCurency = dw.util.Currency.getCurrency(total.getCurrencyCode());
-    var multiplier = Math.pow(10, currentCurency.getDefaultFractionDigits());
-
-    return parseInt(total.value * multiplier, 10);
+    return require('*/cartridge/scripts/stripe/helpers/currencyHelper').toStripeAmount(total.value, total.getCurrencyCode());
 }
 
 /**

@@ -36,16 +36,19 @@ var stripe = Stripe(baseConfig.publicKey, stripeOptions);
 
 var forceSubmit = false;
 
+// Stripe method saved on the basket when the page loaded, then the one submitted on the billing step
+var selectedPaymentMethod = checkoutConfig.selectedPaymentMethod || '';
+
 document.querySelector('button.submit-payment').addEventListener('click', function () {
     var methodId = $('#dwfrm_billing .' + $('.tab-pane.active').attr('id') + ' .payment-form-fields input.form-control').val();
 
     if (methodId !== 'STRIPE_PAYMENT_ELEMENT' && methodId !== 'STRIPE_BANK_TRANSFER') {
         // Any other payment method is submitted by the SFRA billing handler
-        window.localStorage.setItem('stripe_payment_method', '');
+        selectedPaymentMethod = '';
         return;
     }
 
-    window.localStorage.setItem('stripe_payment_method', methodId);
+    selectedPaymentMethod = methodId;
     $('.payment-details')
         .text($('*[data-method-id="' + methodId + '"] > a').text())
         .removeClass('payment-details')
@@ -244,6 +247,12 @@ function elementSubmitControllerCallback(data) {
 }
 
 function handleStripeBankTransferSubmitOrder() {
+    // Not created when the page loads on the Place Order stage, e.g. after a reload
+    if (!window.stripeBankTransferElements) {
+        returnToPaymentStage();
+        return;
+    }
+
     window.stripeBankTransferElements.submit().then(function (result) {
         if (result.error) {
             returnToPaymentStage();
@@ -281,6 +290,13 @@ function handleStripeBankTransferSubmitOrder() {
 }
 
 function handleStripePaymentElementSubmitOrder() {
+    // Not created when the page loads on the Place Order stage, e.g. after a reload
+    if (!window.stripePaymentElements) {
+        returnToPaymentStage();
+        helpers.showCheckoutError($('#payment-element').data('incompletemsg'));
+        return;
+    }
+
     window.stripePaymentElements.submit().then(function (result) {
         if (result.error) {
             returnToPaymentStage();
@@ -447,7 +463,6 @@ document.addEventListener('click', function (event) {
         return;
     }
 
-    var selectedPaymentMethod = window.localStorage.getItem('stripe_payment_method');
     if (selectedPaymentMethod !== 'STRIPE_PAYMENT_ELEMENT' && selectedPaymentMethod !== 'STRIPE_BANK_TRANSFER') {
         return true;
     }

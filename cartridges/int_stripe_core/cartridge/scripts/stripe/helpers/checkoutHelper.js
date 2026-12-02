@@ -184,22 +184,25 @@ function getSavedStripeOrderNumber(lineItemCtnr) {
     return stripeOrderNumber;
 }
 
-exports.getNonGiftCertificateAmount = function (lineItemCtnr) {
+/**
+ * Sums the gift certificate redemptions of a basket or order.
+ * @param {dw.order.LineItemCtnr} lineItemCtnr - Basket or order
+ * @returns {dw.value.Money} - Gift certificate total
+ */
+function getGiftCertificateTotal(lineItemCtnr) {
     const Money = require('dw/value/Money');
-
-    // The total redemption amount of all gift certificate payment instruments in the basket.
     var giftCertTotal = new Money(0.0, lineItemCtnr.getCurrencyCode());
+    var iter = lineItemCtnr.getGiftCertificatePaymentInstruments().iterator();
 
-    // Gets the list of all gift certificate payment instruments
-    var gcPaymentInstrs = lineItemCtnr.getGiftCertificatePaymentInstruments();
-    var iter = gcPaymentInstrs.iterator();
-    var orderPI = null;
-
-    // Sums the total redemption amount.
     while (iter.hasNext()) {
-        orderPI = iter.next();
-        giftCertTotal = giftCertTotal.add(orderPI.getPaymentTransaction().getAmount());
+        giftCertTotal = giftCertTotal.add(iter.next().getPaymentTransaction().getAmount());
     }
+
+    return giftCertTotal;
+}
+
+exports.getNonGiftCertificateAmount = function (lineItemCtnr) {
+    var giftCertTotal = getGiftCertificateTotal(lineItemCtnr);
 
     // Gets the order total.
     var orderTotal = lineItemCtnr.getTotalGrossPrice();
@@ -214,6 +217,66 @@ exports.getNonGiftCertificateAmount = function (lineItemCtnr) {
     // Returns the open amount to be paid.
     return amountOpen;
 };
+
+/**
+ * Gets the amount Stripe must charge for a basket or order.
+ * @param {dw.order.LineItemCtnr} lineItemCtnr - Basket or order
+ * @returns {number} - Stripe amount
+ */
+exports.getStripeAmount = function (lineItemCtnr) {
+    // Gross total only, without getNonGiftCertificateAmount's merchandise-only fallback: a total
+    // missing tax or shipping gives 0, which Stripe rejects, so the order fails instead of being undercharged
+    const total = lineItemCtnr.getTotalGrossPrice();
+    if (!total.available) {
+        return 0;
+    }
+
+    const amountOpen = total.subtract(getGiftCertificateTotal(lineItemCtnr));
+    return require('*/cartridge/scripts/stripe/helpers/currencyHelper')
+        .toStripeAmount(amountOpen.getValue(), lineItemCtnr.getCurrencyCode());
+};
+
+/* eslint-disable no-param-reassign */
+/**
+ * Links a Payment Intent created for an order to that order, and expires the billing page's Checkout Session.
+ * @param {dw.order.Order} order - Order paid by the Payment Intent
+ * @param {Object} paymentIntent - Stripe Payment Intent
+ * @param {dw.order.OrderPaymentInstrument} paymentInstrument - Stripe payment instrument of the order
+ */
+exports.linkPaymentIntentToOrder = function (order, paymentIntent, paymentInstrument) {
+    const stripeChargeCapture = dw.system.Site.getCurrent().getCustomPreferenceValue('stripeChargeCapture');
+    const paymentTransaction = paymentInstrument.paymentTransaction;
+    const checkoutSessionId = order.custom.stripeCheckoutSessionID;
+
+    // The session carries the same order number: expire it so it cannot be paid as well
+    if (checkoutSessionId) {
+        try {
+            require('*/cartridge/scripts/stripe/services/stripeService').checkoutSessions.expire(checkoutSessionId);
+        } catch (e) {
+            // Already complete or expired
+            require('dw/system/Logger').getLogger('Stripe', 'stripe').info('Checkout Session {0} not expired: {1}', checkoutSessionId, e.message);
+        }
+    }
+
+    require('dw/system/Transaction').wrap(function () {
+        order.custom.stripePaymentIntentID = paymentIntent.id;
+        order.custom.stripePaymentSourceID = '';
+        // Paid by this Payment Intent, not by the billing page's Checkout Session. Only written when set:
+        // installs that never used Checkout Sessions may not have the attribute
+        if (checkoutSessionId) {
+            order.custom.stripeCheckoutSessionID = '';
+        }
+
+        if (paymentIntent.charges && paymentIntent.charges.data && paymentIntent.charges.data.length > 0 && paymentIntent.charges.data[0].outcome) {
+            order.custom.stripeRiskLevel = paymentIntent.charges.data[0].outcome.risk_level;
+            order.custom.stripeRiskScore = paymentIntent.charges.data[0].outcome.risk_score;
+        }
+
+        paymentTransaction.setTransactionID(paymentIntent.id);
+        paymentTransaction.setType(stripeChargeCapture ? dw.order.PaymentTransaction.TYPE_CAPTURE : dw.order.PaymentTransaction.TYPE_AUTH);
+    });
+};
+/* eslint-enable no-param-reassign */
 
 /**
  * Attempts to create an order from the current basket
@@ -310,9 +373,12 @@ exports.savePaymentMethodDetails = function (paymentInstrument, paymentMethodDet
 
 exports.getStripeOrderDetails = function (basket) {
     var stripeOrderAmount = exports.getNonGiftCertificateAmount(basket);
-    var currentCurency = dw.util.Currency.getCurrency(stripeOrderAmount.getCurrencyCode() || basket.getCurrencyCode());
-    var multiplier = Math.pow(10, currentCurency.getDefaultFractionDigits());
-    var stripeOrderAmountCalculated = Math.round(stripeOrderAmount.getValue() * multiplier);
+    var currencyHelper = require('*/cartridge/scripts/stripe/helpers/currencyHelper');
+    var currencyCode = stripeOrderAmount.getCurrencyCode() || basket.getCurrencyCode();
+    // Merchandise-only estimate only for Express Checkout display before tax and shipping are known
+    var stripeOrderAmountCalculated = basket.getTotalGrossPrice().available
+        ? exports.getStripeAmount(basket)
+        : currencyHelper.toStripeAmount(stripeOrderAmount.getValue(), currencyCode);
 
     var billingAddress = basket.billingAddress;
     var billingAddressCountryCode = billingAddress ? billingAddress.countryCode.value : '';
@@ -361,7 +427,7 @@ exports.getStripeOrderDetails = function (basket) {
                 description: productName,
                 quantity: productLineItem.quantity.value,
                 currency: productLineItem.price.currencyCode,
-                amount: Math.round(productLineItem.getAdjustedPrice().getValue() * multiplier)
+                amount: currencyHelper.toStripeAmount(productLineItem.getAdjustedPrice().getValue(), currencyCode)
             };
             var productID = (product) ? product.getID() : '';
             if (productID) {
@@ -381,7 +447,7 @@ exports.getStripeOrderDetails = function (basket) {
             type: 'shipping',
             description: 'Shipping',
             currency: shippingTotalPrice.currencyCode,
-            amount: Math.round(shippingTotalPrice.getValue() * multiplier)
+            amount: currencyHelper.toStripeAmount(shippingTotalPrice.getValue(), currencyCode)
         };
         orderItems.push(shippingItem);
 
@@ -395,7 +461,7 @@ exports.getStripeOrderDetails = function (basket) {
             type: 'tax',
             description: 'Taxes',
             currency: basket.totalTax.currencyCode,
-            amount: Math.round(totalTax.getValue() * multiplier)
+            amount: currencyHelper.toStripeAmount(totalTax.getValue(), currencyCode)
         };
         orderItems.push(taxItem);
     }
@@ -431,30 +497,26 @@ exports.getShippingOptionsSFRA = function (params) {
         var shippingLastname = shippingName[1];
         var shipment = currentBasket.defaultShipment;
 
-        // Check to make sure there is a shipping address
-        if (currentBasket.defaultShipment.shippingAddress === null) {
-            Transaction.wrap(function () {
-                var shippingAddress = shipment.shippingAddress;
-                if (shippingAddress === null) {
-                    shippingAddress = shipment.createShippingAddress();
-                }
+        // Rates follow the address selected in the wallet, also when the basket has one (rolled back below)
+        Transaction.wrap(function () {
+            var shippingAddress = shipment.shippingAddress;
+            if (shippingAddress === null) {
+                shippingAddress = shipment.createShippingAddress();
+            }
 
-                shippingAddress.setFirstName(shippingFirstName);
-                shippingAddress.setLastName(shippingLastname);
-                shippingAddress.setAddress1(stripeShippingAddress.line1);
-                shippingAddress.setAddress2(stripeShippingAddress.line2);
-                shippingAddress.setCity(stripeShippingAddress.city);
-                shippingAddress.setPostalCode(stripeShippingAddress.postal_code);
-                shippingAddress.setCountryCode(stripeShippingAddress.country);
+            shippingAddress.setFirstName(shippingFirstName);
+            shippingAddress.setLastName(shippingLastname);
+            shippingAddress.setAddress1(stripeShippingAddress.line1);
+            shippingAddress.setAddress2(stripeShippingAddress.line2);
+            shippingAddress.setCity(stripeShippingAddress.city);
+            shippingAddress.setPostalCode(stripeShippingAddress.postal_code);
+            shippingAddress.setCountryCode(stripeShippingAddress.country);
+            shippingAddress.setStateCode(stripeShippingAddress.state || null);
 
-                if (!empty(stripeShippingAddress.state)) {
-                    shippingAddress.setStateCode(stripeShippingAddress.state);
-                }
-                if (!shippingAddress.phone) {
-                    shippingAddress.setPhone(params.phone);
-                }
-            });
-        }
+            if (!shippingAddress.phone) {
+                shippingAddress.setPhone(params.phone);
+            }
+        });
     }
 
     if (params.pid) {
@@ -474,8 +536,7 @@ exports.getShippingOptionsSFRA = function (params) {
 
     var shipments = currentBasket.getShipments();
 
-    var currentCurency = dw.util.Currency.getCurrency(currentBasket.getCurrencyCode());
-    var multiplier = Math.pow(10, currentCurency.getDefaultFractionDigits());
+    var currencyHelper = require('*/cartridge/scripts/stripe/helpers/currencyHelper');
 
     var shipmentShippingModel = dw.order.ShippingMgr.getShipmentShippingModel(shipments[0]);
     var shippingMethods = shipmentShippingModel.getApplicableShippingMethods();
@@ -492,7 +553,7 @@ exports.getShippingOptionsSFRA = function (params) {
                 returnObj.shippingMethods.push({
                     id: shippingMethod.ID,
                     displayName: shippingMethod.displayName,
-                    amount: Math.round(shipmentShippingModel.getShippingCost(shippingMethod).amount.value * multiplier)
+                    amount: currencyHelper.toStripeAmount(shipmentShippingModel.getShippingCost(shippingMethod).amount.value, currentBasket.getCurrencyCode())
                 });
             }
         }
@@ -501,6 +562,17 @@ exports.getShippingOptionsSFRA = function (params) {
     returnObj.cartTotal = exports.getStripeOrderDetails(currentBasket).amount;
 
     Transaction.rollback();
+
+    // Temporary baskets are limited per customer; this one is not used again
+    if (params.pid) {
+        try {
+            Transaction.wrap(function () {
+                BasketMgr.deleteTemporaryBasket(currentBasket);
+            });
+        } catch (e) {
+            // Expires on its own
+        }
+    }
 
     return returnObj;
 };
@@ -525,14 +597,13 @@ exports.getShippingOptionsSiteGenesis = function (params) {
 
     var shipments = currentBasket.getShipments();
 
-    var currentCurency = dw.util.Currency.getCurrency(currentBasket.getCurrencyCode());
-    var multiplier = Math.pow(10, currentCurency.getDefaultFractionDigits());
+    var currencyHelper = require('*/cartridge/scripts/stripe/helpers/currencyHelper');
 
     var shipmentShippingModel = dw.order.ShippingMgr.getShipmentShippingModel(shipments[0]);
     var shippingMethods = shipmentShippingModel.getApplicableShippingMethods();
 
     if (!empty(params.selectedShippingRateId) && !empty(params.selectedShippingRateId.stringValue)) {
-        cart.updateShipmentShippingMethod(shipments[0].ID, params.selectedShippingRateId);
+        cart.updateShipmentShippingMethod(shipments[0].ID, params.selectedShippingRateId.stringValue);
         cart.calculate();
     } else {
         // Filter out whatever the method associated with in store pickup
@@ -543,7 +614,7 @@ exports.getShippingOptionsSiteGenesis = function (params) {
                 returnObj.shippingMethods.push({
                     id: shippingMethod.ID,
                     displayName: shippingMethod.displayName,
-                    amount: Math.round(shipmentShippingModel.getShippingCost(shippingMethod).amount.value * multiplier)
+                    amount: currencyHelper.toStripeAmount(shipmentShippingModel.getShippingCost(shippingMethod).amount.value, currentBasket.getCurrencyCode())
                 });
             }
         }
@@ -552,6 +623,17 @@ exports.getShippingOptionsSiteGenesis = function (params) {
     returnObj.cartTotal = exports.getStripeOrderDetails(currentBasket).amount;
 
     Transaction.rollback();
+
+    // Temporary baskets are limited per customer; this one is not used again
+    if (!empty(params.pid) && !empty(params.pid.stringValue)) {
+        try {
+            Transaction.wrap(function () {
+                BasketMgr.deleteTemporaryBasket(currentBasket);
+            });
+        } catch (e) {
+            // Expires on its own
+        }
+    }
 
     return returnObj;
 };
@@ -591,26 +673,8 @@ exports.isBasketPaymentIntentValid = function () {
     /*
      * validate basket currency code and amount are same as currency code and amount from payment intent
      */
-    const Money = require('dw/value/Money');
     const basketCurrencyCode = currentBasket.getCurrencyCode();
-    const basketTotal = currentBasket.getTotalGrossPrice();
-
-    var basketCurency = dw.util.Currency.getCurrency(basketCurrencyCode);
-    var multiplier = Math.pow(10, basketCurency.getDefaultFractionDigits());
-
-    // Iterates over the list of gift certificate payment instruments
-    // and updates the total redemption amount.
-    var gcPaymentInstrs = currentBasket.getGiftCertificatePaymentInstruments().iterator();
-    var orderPI = null;
-    var giftCertTotal = new Money(0.0, currentBasket.getCurrencyCode());
-
-    while (gcPaymentInstrs.hasNext()) {
-        orderPI = gcPaymentInstrs.next();
-        giftCertTotal = giftCertTotal.add(orderPI.getPaymentTransaction().getAmount());
-    }
-
-    var totalAmount = basketTotal.subtract(giftCertTotal);
-    const amount = Math.round(totalAmount.getValue() * multiplier);
+    const amount = exports.getStripeAmount(currentBasket);
 
     if (amount !== paymentIntent.amount || basketCurrencyCode.toLowerCase() !== paymentIntent.currency.toLowerCase()) {
         /*
@@ -862,13 +926,12 @@ exports.createCheckoutSession = function (basket) {
  * @return {boolean} - True if amount and currency match
  */
 exports.isCheckoutSessionAmountValid = function (checkoutSession, lineItemCtnr) {
-    const expected = exports.getStripeOrderDetails(lineItemCtnr);
     const conversion = checkoutSession.currency_conversion;
     const sessionAmount = conversion ? conversion.amount_total : checkoutSession.amount_total;
     const sessionCurrency = conversion ? conversion.source_currency : checkoutSession.currency;
 
-    return sessionAmount === expected.amount
-        && String(sessionCurrency).toLowerCase() === expected.currency;
+    return sessionAmount === exports.getStripeAmount(lineItemCtnr)
+        && String(sessionCurrency).toLowerCase() === String(lineItemCtnr.getCurrencyCode()).toLowerCase();
 };
 
 /**

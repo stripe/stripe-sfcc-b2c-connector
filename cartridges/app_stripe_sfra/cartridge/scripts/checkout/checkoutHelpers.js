@@ -193,29 +193,10 @@ if (stripeHelper.isStripeEnabled()) {
     };
 
     COHelpers.buildPaymentIntentPayload = function buildPaymentIntentPayload(order, req, stripeChargeCapture, stripePaymentInstrument) {
-        var Money = require('dw/value/Money');
-       
         var stripeService = require('*/cartridge/scripts/stripe/services/stripeService');
 
         var orderCurrencyCode = order.getCurrencyCode();
-        var orderTotal = order.getTotalGrossPrice();
-
-        var orderCurency = dw.util.Currency.getCurrency(orderCurrencyCode);
-        var multiplier = Math.pow(10, orderCurency.getDefaultFractionDigits());
-
-        // Iterates over the list of gift certificate payment instruments
-        // and updates the total redemption amount.
-        var gcPaymentInstrs = order.getGiftCertificatePaymentInstruments().iterator();
-        var orderPI = null;
-        var giftCertTotal = new Money(0.0, order.getCurrencyCode());
-
-        while (gcPaymentInstrs.hasNext()) {
-            orderPI = gcPaymentInstrs.next();
-            giftCertTotal = giftCertTotal.add(orderPI.getPaymentTransaction().getAmount());
-        }
-
-        var totalAmount = orderTotal.subtract(giftCertTotal);
-        var amount = Math.round(totalAmount.getValue() * multiplier);
+        var amount = checkoutHelper.getStripeAmount(order);
 
         var shippingAddress = null;
         var shipments = order.getShipments();

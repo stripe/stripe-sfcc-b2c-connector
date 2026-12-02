@@ -89,7 +89,7 @@ function getStripeServiceDefinition() {
                     name: 'Stripe SFCCB2C',
                     partner_id: 'pp_partner_Fs71dOwRYXhmze',
                     url: 'https://docs.stripe.com/use-stripe-apps/salesforce-commerce-cloud',
-                    version: '24.1.1.' + framework
+                    version: '24.1.2.' + framework
                 }
             };
 
@@ -556,6 +556,14 @@ exports.checkoutSessions = {
             endpoint: '/checkout/sessions/' + sessionId,
             httpMethod: 'POST',
             payload: updateObject
+        };
+
+        return callService(requestObject);
+    },
+    expire: function (sessionId) {
+        var requestObject = {
+            endpoint: '/checkout/sessions/' + sessionId + '/expire',
+            httpMethod: 'POST'
         };
 
         return callService(requestObject);

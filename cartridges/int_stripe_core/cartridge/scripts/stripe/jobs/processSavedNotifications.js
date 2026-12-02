@@ -381,11 +381,13 @@ function processChargeRefunded(stripeNotificationObject, order, stripePaymentIns
     var chargeRefundedJSON = JSON.parse(stripeNotificationObject.custom.stripeWebhookData);
 
     Transaction.wrap(function () {
-        const amountRefunded = chargeRefundedJSON.data.object.amount_refunded;
+        // amount_refunded is the charge's running total; this event's refund is the increase
+        const previousAttributes = chargeRefundedJSON.data.previous_attributes;
+        const previouslyRefunded = previousAttributes && typeof previousAttributes.amount_refunded === 'number'
+            ? previousAttributes.amount_refunded : 0;
+        const amountRefunded = chargeRefundedJSON.data.object.amount_refunded - previouslyRefunded;
         const currencyCode = order.getCurrencyCode();
-        const currency = require('dw/util/Currency').getCurrency(currencyCode);
-        const fractionDigits = currency ? currency.getDefaultFractionDigits() : 2;
-        const moneyRefunded = new Money(amountRefunded / Math.pow(10, fractionDigits), currencyCode);
+        const moneyRefunded = new Money(require('*/cartridge/scripts/stripe/helpers/currencyHelper').fromStripeAmount(amountRefunded, currencyCode), currencyCode);
 
         const noteTitle = Resource.msg('order.amountrefunded', 'stripe', null);
         const noteMessage = Resource.msgf('order.amountrefundedmsg', 'stripe', null, moneyRefunded.toString(), order.getOrderNo());
@@ -601,7 +603,9 @@ function processCheckoutSessionExpired(stripeNotificationObject) {
 
         // Sessions of earlier billing page loads carry the same order number
         if (!order || order.custom.stripeCheckoutSessionID !== checkoutSession.id
-            || order.status.value !== Order.ORDER_STATUS_CREATED) {
+            || order.status.value !== Order.ORDER_STATUS_CREATED
+            // Paid by its own Payment Intent: linkPaymentIntentToOrder drops the session ID, this covers older orders
+            || order.custom.stripePaymentIntentID) {
             return;
         }
 
@@ -632,21 +636,27 @@ function isPaymentCaptured(stripeNotificationObject) {
  */
 function isForeignCheckoutSessionEvent(stripeNotificationObject, order, stripeObject, paymentIntentId) {
     const orderSessionId = order.custom.stripeCheckoutSessionID;
-    if (!orderSessionId) {
-        return false;
-    }
-
+    const checkoutHelper = require('*/cartridge/scripts/stripe/helpers/checkoutHelper');
     var matches;
-    if (stripeObject.object === 'checkout.session') {
+
+    if (!orderSessionId) {
+        if (stripeObject.object !== 'checkout.session') {
+            return false;
+        }
+        // Session event for an order created without a session
+        matches = false;
+    } else if (stripeObject.object === 'checkout.session') {
         // Every session created on the billing page carries the same order number
         matches = stripeObject.id === orderSessionId
-            && require('*/cartridge/scripts/stripe/helpers/checkoutHelper').isCheckoutSessionAmountValid(stripeObject, order);
+            && checkoutHelper.isCheckoutSessionAmountValid(stripeObject, order);
     } else if (order.custom.stripePaymentIntentID) {
         matches = paymentIntentId === order.custom.stripePaymentIntentID;
     } else {
         try {
             const orderSession = require('*/cartridge/scripts/stripe/services/stripeService').checkoutSessions.retrieve(orderSessionId);
-            matches = !!paymentIntentId && orderSession.payment_intent === paymentIntentId;
+            // The basket total may have changed after the session was created
+            matches = !!paymentIntentId && orderSession.payment_intent === paymentIntentId
+                && checkoutHelper.isCheckoutSessionAmountValid(orderSession, order);
         } catch (e) {
             // Left in PROCESS: retried by the next job run
             logger.error('Could not retrieve Checkout Session {0} for order {1}: {2}', orderSessionId, order.orderNo, e.message);
@@ -655,11 +665,15 @@ function isForeignCheckoutSessionEvent(stripeNotificationObject, order, stripeOb
     }
 
     if (!matches) {
+        const mismatch = orderSessionId
+            ? 'does not belong to Checkout Session ' + orderSessionId + ' of this order or its amount does not match'
+            : 'is for a Checkout Session but this order has none';
         Transaction.wrap(function () {
-            order.addNote('Stripe Processing Job Note', 'Event ' + stripeNotificationObject.custom.stripeEventId + ' does not belong to Checkout Session ' + orderSessionId + ' of this order or its amount does not match, order not updated. Manual review required.');
+            order.addNote('Stripe Processing Job Note', 'Event ' + stripeNotificationObject.custom.stripeEventId + ' ' + mismatch
+                + ', order not updated. Any payment it carries is not refunded automatically. Manual review required.');
             stripeNotificationObject.custom.processingStatus = 'PROCESSED'; // eslint-disable-line
         });
-        logger.warn('Event {0} does not match Checkout Session {1} of order {2}, order not updated.', stripeNotificationObject.custom.stripeEventId, orderSessionId, order.orderNo);
+        logger.warn('Event {0} {1}, order {2} not updated.', stripeNotificationObject.custom.stripeEventId, mismatch, order.orderNo);
     }
 
     return !matches;

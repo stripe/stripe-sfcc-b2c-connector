@@ -9,7 +9,6 @@ var OrderMgr = require('dw/order/OrderMgr');
 var PaymentMgr = require('dw/order/PaymentMgr');
 var Transaction = require('dw/system/Transaction');
 var Resource = require('dw/web/Resource');
-var Money = require('dw/value/Money');
 
 var URLUtils = require('dw/web/URLUtils');
 var stripePaymentsHelper = require('*/cartridge/scripts/stripe/helpers/controllers/stripePaymentsHelper');
@@ -237,27 +236,19 @@ function paymentElementSubmitOrder() {
 
     var COBilling = app.getController('COBilling');
 
-    Transaction.wrap(function () {
-        if (!COBilling.ValidatePayment(cart)) {
-            responsePayload = {
-                error: true
-            };
-            response.setContentType('application/json');
-            response.writer.print(JSON.stringify(responsePayload));
-        }
-    });
-
     // Recalculate the payments. If there is only gift certificates, make sure it covers the order total, if not
     // back to billing page.
-    Transaction.wrap(function () {
-        if (!cart.calculatePaymentTransactionTotal()) {
-            responsePayload = {
-                error: true
-            };
-            response.setContentType('application/json');
-            response.writer.print(JSON.stringify(responsePayload));
-        }
+    var isPaymentValid = Transaction.wrap(function () {
+        return COBilling.ValidatePayment(cart) && cart.calculatePaymentTransactionTotal();
     });
+    if (!isPaymentValid) {
+        responsePayload = {
+            error: true
+        };
+        response.setContentType('application/json');
+        response.writer.print(JSON.stringify(responsePayload));
+        return;
+    }
 
     // Handle used addresses and credit cards.
     var saveCCResult = COBilling.SaveCreditCard();
@@ -365,25 +356,7 @@ function paymentElementSubmitOrder() {
 
     try {
         var orderCurrencyCode = order.getCurrencyCode();
-        var orderTotal = order.getTotalGrossPrice();
-
-        var orderCurency = dw.util.Currency.getCurrency(orderCurrencyCode);
-        var multiplier = Math.pow(10, orderCurency.getDefaultFractionDigits());
-
-        // Iterates over the list of gift certificate payment instruments
-        // and updates the total redemption amount.
-        var gcPaymentInstrs = order.getGiftCertificatePaymentInstruments().iterator();
-        var orderPI = null;
-        var giftCertTotal = new Money(0.0, order.getCurrencyCode());
-
-        while (gcPaymentInstrs.hasNext()) {
-            orderPI = gcPaymentInstrs.next();
-            giftCertTotal = giftCertTotal.add(orderPI.getPaymentTransaction().getAmount());
-        }
-
-        var totalAmount = orderTotal.subtract(giftCertTotal);
-
-        var amount = Math.round(totalAmount.getValue() * multiplier);
+        var amount = checkoutHelper.getStripeAmount(order);
 
         var shippingAddress = null;
         var shipments = order.getShipments();
@@ -489,19 +462,7 @@ function paymentElementSubmitOrder() {
         var paymentIntent = idempotencyHelper.callWithRetry(function () {
             return stripeService.paymentIntents.create(createPaymentIntentPayload, paymentIntentIdempotencyKey);
         }, paymentIntentIdempotencyKey);
-        var paymentTransaction = stripePaymentInstrument.paymentTransaction;
-        Transaction.wrap(function () {
-            order.custom.stripePaymentIntentID = paymentIntent.id;
-            order.custom.stripePaymentSourceID = '';
-
-            if (paymentIntent.charges && paymentIntent.charges.data && paymentIntent.charges.data.length > 0 && paymentIntent.charges.data[0].outcome) {
-                order.custom.stripeRiskLevel = paymentIntent.charges.data[0].outcome.risk_level;
-                order.custom.stripeRiskScore = paymentIntent.charges.data[0].outcome.risk_score;
-            }
-
-            paymentTransaction.setTransactionID(paymentIntent.id);
-            paymentTransaction.setType(stripeChargeCapture ? dw.order.PaymentTransaction.TYPE_CAPTURE : dw.order.PaymentTransaction.TYPE_AUTH);
-        });
+        checkoutHelper.linkPaymentIntentToOrder(order, paymentIntent, stripePaymentInstrument);
 
         responsePayload.clientSecret = paymentIntent.client_secret;
         responsePayload.status = paymentIntent.status;
@@ -601,69 +562,60 @@ function expressCheckoutSubmitOrder() {
         cart.calculate();
     });
 
-    // Check to make sure there is a shipping address
-    if (cart.object.defaultShipment.shippingAddress === null) {
-        var shipment = cart.object.defaultShipment;
-        var shippingAddress = shipment.shippingAddress;
+    // The address confirmed in the wallet replaces one already on the basket
+    var shippingAddress = shipment.shippingAddress;
 
-        Transaction.wrap(function () {
-            if (shippingAddress === null) {
-                shippingAddress = shipment.createShippingAddress();
-            }
+    Transaction.wrap(function () {
+        if (shippingAddress === null) {
+            shippingAddress = shipment.createShippingAddress();
+        }
 
-            shippingAddress.setFirstName(shippingFirstName);
-            shippingAddress.setLastName(shippingLastname);
-            shippingAddress.setAddress1(stripeShippingAddress.line1);
-            shippingAddress.setAddress2(stripeShippingAddress.line2);
-            shippingAddress.setCity(stripeShippingAddress.city);
-            shippingAddress.setPostalCode(stripeShippingAddress.postal_code);
-            shippingAddress.setCountryCode(stripeShippingAddress.country);
-    
-            if (!empty(stripeShippingAddress.state)) {
-                shippingAddress.setStateCode(stripeShippingAddress.state);
-            }
-            if (!shippingAddress.phone) {
-                shippingAddress.setPhone(request.httpParameterMap.phone.value);
-            }
-        });
-    }
+        shippingAddress.setFirstName(shippingFirstName);
+        shippingAddress.setLastName(shippingLastname);
+        shippingAddress.setAddress1(stripeShippingAddress.line1);
+        shippingAddress.setAddress2(stripeShippingAddress.line2);
+        shippingAddress.setCity(stripeShippingAddress.city);
+        shippingAddress.setPostalCode(stripeShippingAddress.postal_code);
+        shippingAddress.setCountryCode(stripeShippingAddress.country);
+        shippingAddress.setStateCode(stripeShippingAddress.state || null);
+
+        if (request.httpParameterMap.phone.value) {
+            shippingAddress.setPhone(request.httpParameterMap.phone.value);
+        }
+    });
 
     var stripeBillingAddress = JSON.parse(request.httpParameterMap.billingAddress.value);
     var billingName = request.httpParameterMap.billingName.value.split(' ');
     var billingFirstName = billingName[0];
     var billingLastName = billingName[1];
-    // Check to make sure billing address exists
-    if (!cart.object.billingAddress) {
-        var billingAddress = cart.object.billingAddress;
+    // The wallet's billing details replace a billing address already on the basket
+    var billingAddress = cart.object.billingAddress;
 
-        Transaction.wrap(function () {
-            if (!billingAddress) {
-                billingAddress = cart.object.createBillingAddress();
-            }
+    Transaction.wrap(function () {
+        if (!billingAddress) {
+            billingAddress = cart.object.createBillingAddress();
+        }
 
-            billingAddress.setFirstName(billingFirstName);
-            billingAddress.setLastName(billingLastName);
-            billingAddress.setAddress1(stripeBillingAddress.line1);
-            billingAddress.setAddress2(stripeBillingAddress.line2);
-            billingAddress.setCity(stripeBillingAddress.city);
-            billingAddress.setPostalCode(stripeBillingAddress.postal_code);
+        billingAddress.setFirstName(billingFirstName);
+        billingAddress.setLastName(billingLastName);
+        billingAddress.setAddress1(stripeBillingAddress.line1);
+        billingAddress.setAddress2(stripeBillingAddress.line2);
+        billingAddress.setCity(stripeBillingAddress.city);
+        billingAddress.setPostalCode(stripeBillingAddress.postal_code);
+        billingAddress.setStateCode(stripeBillingAddress.state || null);
+        billingAddress.setCountryCode(stripeBillingAddress.country);
 
-            if (!empty(stripeBillingAddress.state)) {
-                billingAddress.setStateCode(stripeBillingAddress.state);
-            }
-            billingAddress.setCountryCode(stripeBillingAddress.country);
-            if (!billingAddress.phone) {
-                billingAddress.setPhone(request.httpParameterMap.phone.value);
-            }
-        });
-    }
+        if (request.httpParameterMap.phone.value) {
+            billingAddress.setPhone(request.httpParameterMap.phone.value);
+        }
+    });
 
     Transaction.wrap(function () {
         if (customer.authenticated && customer.registered) {
             cart.object.customerEmail = customer.profile.email;
             cart.object.customerNo = customer.profile.customerNo;
         } else {
-            cart.object.customerEmail = req.httpParameterMap.email.value;
+            cart.object.customerEmail = request.httpParameterMap.email.value;
         }
     });
 
@@ -679,15 +631,17 @@ function expressCheckoutSubmitOrder() {
 
     // Recalculate the payments. If there is only gift certificates, make sure it covers the order total, if not
     // back to billing page.
-    Transaction.wrap(function () {
-        if (!cart.calculatePaymentTransactionTotal()) {
-            responsePayload = {
-                error: true
-            };
-            response.setContentType('application/json');
-            response.writer.print(JSON.stringify(responsePayload));
-        }
+    var isPaymentTotalValid = Transaction.wrap(function () {
+        return cart.calculatePaymentTransactionTotal();
     });
+    if (!isPaymentTotalValid) {
+        responsePayload = {
+            error: true
+        };
+        response.setContentType('application/json');
+        response.writer.print(JSON.stringify(responsePayload));
+        return;
+    }
 
     // Handle used addresses and credit cards.
     var saveCCResult = COBilling.SaveCreditCard();
@@ -784,6 +738,7 @@ function expressCheckoutSubmitOrder() {
         stripePaymentsHelper.LogStripeErrorMessage('StripePayments.PaymentElementSubmitOrder Create Payment Intent: Error on paymentMethod is STRIPE_PAYMENT_ELEMENT check');
         Transaction.wrap(function () {
             order.addNote('Stripe Error', 'Try to process Order as STRIPE_PAYMENT_ELEMENT for a different payment method');
+            OrderMgr.failOrder(order, true);
         });
         return;
     }
@@ -798,25 +753,7 @@ function expressCheckoutSubmitOrder() {
 
     try {
         var orderCurrencyCode = order.getCurrencyCode();
-        var orderTotal = order.getTotalGrossPrice();
-
-        var orderCurency = dw.util.Currency.getCurrency(orderCurrencyCode);
-        var multiplier = Math.pow(10, orderCurency.getDefaultFractionDigits());
-
-        // Iterates over the list of gift certificate payment instruments
-        // and updates the total redemption amount.
-        var gcPaymentInstrs = order.getGiftCertificatePaymentInstruments().iterator();
-        var orderPI = null;
-        var giftCertTotal = new Money(0.0, order.getCurrencyCode());
-
-        while (gcPaymentInstrs.hasNext()) {
-            orderPI = gcPaymentInstrs.next();
-            giftCertTotal = giftCertTotal.add(orderPI.getPaymentTransaction().getAmount());
-        }
-
-        var totalAmount = orderTotal.subtract(giftCertTotal);
-
-        var amount = Math.round(totalAmount.getValue() * multiplier);
+        var amount = checkoutHelper.getStripeAmount(order);
 
         var shippingAddress = null;
         var shipments = order.getShipments();
@@ -891,19 +828,7 @@ function expressCheckoutSubmitOrder() {
         var paymentIntent = idempotencyHelper.callWithRetry(function () {
             return stripeService.paymentIntents.create(createPaymentIntentPayload, paymentIntentIdempotencyKey);
         }, paymentIntentIdempotencyKey);
-        var paymentTransaction = stripePaymentInstrument.paymentTransaction;
-        Transaction.wrap(function () {
-            order.custom.stripePaymentIntentID = paymentIntent.id;
-            order.custom.stripePaymentSourceID = '';
-
-            if (paymentIntent.charges && paymentIntent.charges.data && paymentIntent.charges.data.length > 0 && paymentIntent.charges.data[0].outcome) {
-                order.custom.stripeRiskLevel = paymentIntent.charges.data[0].outcome.risk_level;
-                order.custom.stripeRiskScore = paymentIntent.charges.data[0].outcome.risk_score;
-            }
-
-            paymentTransaction.setTransactionID(paymentIntent.id);
-            paymentTransaction.setType(stripeChargeCapture ? dw.order.PaymentTransaction.TYPE_CAPTURE : dw.order.PaymentTransaction.TYPE_AUTH);
-        });
+        checkoutHelper.linkPaymentIntentToOrder(order, paymentIntent, stripePaymentInstrument);
 
         responsePayload.clientSecret = paymentIntent.client_secret;
     } catch (e) {
