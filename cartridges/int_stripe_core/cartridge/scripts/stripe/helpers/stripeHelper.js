@@ -69,12 +69,29 @@ exports.getStripeApiVersion = function () {
 
 exports.isStripeAPMPayment = isStripeAPMPayment;
 
+// Cached result of the cartridge path check, per site (a job step can run for several sites)
+var detectedSFRA = {};
+
 /**
  * Returns if the current site is SFRA
  * @returns {boolean} True if SFRA
  */
 exports.isSFRA = function () {
-    return Site.getCurrent().getCustomPreferenceValue('stripeIsSFRA');
+    if (Site.getCurrent().getCustomPreferenceValue('stripeIsSFRA')) {
+        return true;
+    }
+
+    // The preference defaults to false: also detect SFRA by its checkout helpers on the cartridge path.
+    // The Business Manager path (bm_app_storefront_base) has no checkout helpers, so BM keeps the preference
+    var siteID = Site.getCurrent().getID();
+    if (!(siteID in detectedSFRA)) {
+        try {
+            detectedSFRA[siteID] = typeof require('*/cartridge/scripts/checkout/checkoutHelpers').sendConfirmationEmail === 'function';
+        } catch (e) {
+            detectedSFRA[siteID] = false;
+        }
+    }
+    return detectedSFRA[siteID];
 };
 
 /**
@@ -130,6 +147,15 @@ exports.getStripePaymentElementAppearanceOptions = function () {
     }
 
     return { appearance: appearance, fonts: fonts };
+};
+
+/**
+ * Gets the Payment Element layout from site preferences.
+ * @returns {string|null} - auto, tabs or accordion; null for Stripe's default
+ */
+exports.getStripePaymentElementLayout = function () {
+    var layout = Site.getCurrent().getCustomPreferenceValue('stripePaymentElementLayout');
+    return (layout && layout.value) || null;
 };
 
 /**

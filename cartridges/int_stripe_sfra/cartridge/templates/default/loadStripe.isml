@@ -12,5 +12,8 @@
 
 		<isset name="clientConfigHelper" value="${require('*/cartridge/scripts/stripe/clientConfigHelper')}" scope="page" />
 		<script type="application/json" id="stripe-base-config"><isprint value="${clientConfigHelper.toScriptJson(clientConfigHelper.getBaseConfig())}" encoding="off" /></script>
+		<isif condition="${stripeHelper.isStripeExpressCheckoutMinicartEnabled()}">
+			<script defer="defer" src="${URLUtils.staticURL('/js/stripe.minicartExpressCheckout.js')}"></script>
+		</isif>
 	</isif>
 </isif>

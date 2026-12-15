@@ -7,6 +7,7 @@
 
     <form class="stripe-quick-setup-form" id="stripe-quick-setup-form"
 		action="${URLUtils.url('StripeBM-HandleStripeQuickSetup')}" method="POST">
+		<input type="hidden" name="${dw.web.CSRFProtection.getTokenName()}" value="${dw.web.CSRFProtection.generateToken()}" />
 	    <table width="100%" cellspacing="15" cellpadding="0" border="0">
 			<tbody>
 				<tr>
@@ -36,7 +37,7 @@
 						${Resource.msg('quicksetup.privatekey','stripebm', null)}
 					</td>
 					<td style="width:70%">
-						<input id="stripe_private_key" name="stripe_private_key" required />
+						<input id="stripe_private_key" name="stripe_private_key" type="password" autocomplete="off" required />
 					</td>
 				</tr>
 				<tr>

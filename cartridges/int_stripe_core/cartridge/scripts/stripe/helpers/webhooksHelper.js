@@ -99,6 +99,58 @@ function computeSignature(payload, secret) {
     return Encoding.toHex(HMAC.digest(payload, secret));
 }
 
+/**
+ * Picks the event fields the webhook job relies on.
+ *
+ * @param {Object} event - Stripe event
+ * @returns {string} - Comparable JSON of those fields
+ */
+function getTrustedEventFields(event) {
+    var data = (event && event.data) || {};
+    var object = data.object || {};
+    var metadata = object.metadata || {};
+    var previous = data.previous_attributes || {};
+    var outcome = object.outcome || {};
+    var paymentIntent = object.payment_intent && typeof object.payment_intent === 'object'
+        ? object.payment_intent.id : object.payment_intent;
+    // Review events: the charge checked for a partial refund
+    var charge = object.charge && typeof object.charge === 'object' ? object.charge.id : object.charge;
+
+    // Field by field, not the whole object: the endpoint and the API may render the event in different API versions
+    return JSON.stringify([
+        event && event.type, event && event.livemode,
+        object.object, object.id, object.status, object.payment_status, object.closed_reason,
+        object.amount, object.amount_total, object.amount_refunded, object.refunded, object.currency,
+        object.captured, charge, outcome.risk_level, outcome.risk_score,
+        paymentIntent, metadata.order_id, metadata.site_id, previous.amount_refunded
+    ].map(function (value) {
+        return value === undefined ? null : value;
+    }));
+}
+
+/**
+ * Confirms a signed event with the Stripe API, so a leaked signing secret cannot forge events.
+ *
+ * @param {Object} json - Event received
+ * @returns {boolean} - True if Stripe returns the same event
+ */
+function isEventConfirmedByStripe(json) {
+    var stripeEvent;
+    try {
+        stripeEvent = require('*/cartridge/scripts/stripe/services/stripeService').events.retrieve(json.id);
+    } catch (e) {
+        Logger.error('Stripe webhook event {0} could not be confirmed with the Stripe API, not stored: {1}', json.id, e.message);
+        return false;
+    }
+
+    if (getTrustedEventFields(stripeEvent) !== getTrustedEventFields(json)) {
+        Logger.error('Stripe webhook event {0} differs from the event returned by the Stripe API, not stored', json.id);
+        return false;
+    }
+
+    return true;
+}
+
 exports.processIncomingNotification = function () {
     const DEFAULT_TOLERANCE = 300;
     const EXPECTED_SCHEME = 'v1';
@@ -139,6 +191,15 @@ exports.processIncomingNotification = function () {
 
         var json = JSON.parse(payload);
 
+        // Only events that would be stored; a 500 makes Stripe redeliver after a transient API error
+        if (isWebHookStatusValid(json.type)
+            && isSourceHasValidType(json)
+            && CustomObjectMgr.getCustomObject(NOTIFICATIONS_CUSTOM_OBJECT_TYPE, json.id) === null
+            && !isEventConfirmedByStripe(json)) {
+            response.setStatus(500);
+            return false;
+        }
+
         var success = Transaction.wrap(function () {
             if (CustomObjectMgr.getCustomObject(NOTIFICATIONS_CUSTOM_OBJECT_TYPE, json.id) === null) {
                 if (isWebHookStatusValid(json.type) && isSourceHasValidType(json)) {
@@ -147,8 +208,10 @@ exports.processIncomingNotification = function () {
                     stripeNotification.custom.dateCreated = json.created;
                     stripeNotification.custom.stripeObjectId = json.data.object.id;
                     stripeNotification.custom.stripeObjectType = json.data.object.object;
-                    stripeNotification.custom.amount = json.data.object.amount;
-                    stripeNotification.custom.currency = json.data.object.currency;
+                    // Checkout Sessions have amount_total; review events have neither
+                    var eventAmount = 'amount' in json.data.object ? json.data.object.amount : json.data.object.amount_total;
+                    stripeNotification.custom.amount = eventAmount === undefined || eventAmount === null ? '' : String(eventAmount);
+                    stripeNotification.custom.currency = json.data.object.currency || '';
 
                     switch (json.data.object.object) {
                         case 'source':

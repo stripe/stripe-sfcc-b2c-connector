@@ -1,0 +1,1 @@
+<iscomment>Empty extension point: override in a cartridge left of app_stripe_sfra to render other payment methods' panes. pdict is the billing pdict.</iscomment>

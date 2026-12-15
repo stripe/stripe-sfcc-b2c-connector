@@ -82,14 +82,15 @@ function getStripeServiceDefinition() {
             const Site = require('dw/system/Site');
             const apiKey = Site.current.getCustomPreferenceValue('stripeApiKey');
             const apiVersion = Site.current.getCustomPreferenceValue('stripeApiVersion');
-            const framework = require('*/cartridge/scripts/stripe/helpers/stripeHelper').isSFRA() ? 'SFRA' : 'SiteGenesis';
+            // appInfo only: the preference, so no storefront helpers are loaded on every Stripe call
+            const framework = Site.current.getCustomPreferenceValue('stripeIsSFRA') ? 'SFRA' : 'SiteGenesis';
 
             var stripeHeader = {
                 application: {
                     name: 'Stripe SFCCB2C',
                     partner_id: 'pp_partner_Fs71dOwRYXhmze',
                     url: 'https://docs.stripe.com/use-stripe-apps/salesforce-commerce-cloud',
-                    version: '24.1.2.' + framework
+                    version: '24.2.0.' + framework
                 }
             };
 
@@ -598,5 +599,19 @@ exports.refunds = {
         };
 
         return callService(requestObject);
+    }
+};
+
+// https://docs.stripe.com/api/events/retrieve
+exports.events = {
+    retrieve: function (eventId) {
+        if (!/^evt_[A-Za-z0-9]+$/.test(eventId)) {
+            throw new Error('Invalid Stripe event ID.');
+        }
+
+        return callService({
+            endpoint: '/events/' + eventId,
+            httpMethod: 'GET'
+        });
     }
 };

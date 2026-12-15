@@ -19,6 +19,20 @@ const OrderMgr = require('dw/order/OrderMgr');
 const Resource = require('dw/web/Resource');
 
 /**
+ * Builds the BM message for a refund or capture that did not succeed.
+ * @param {string} resourceKey - stripebm.properties key
+ * @param {Object} result - Stripe refund, charge or payment intent
+ * @returns {string} message
+ */
+function getStatusMessage(resourceKey, result) {
+    var status = (result && result.status) || 'unknown';
+    if (result && result.failure_reason) {
+        status += ' (' + result.failure_reason + ')';
+    }
+    return Resource.msgf(resourceKey, 'stripebm', null, status);
+}
+
+/**
  * Get Site object by site ID
  *
  * @param {string} siteID id of site to check
@@ -35,6 +49,16 @@ function getSite(siteID) {
     }
 
     return null;
+}
+
+/**
+ * Masks a secret for display.
+ *
+ * @param {string} value - Secret
+ * @return {string} First 8 and last 4 characters
+ */
+function maskSecret(value) {
+    return value && value.length > 12 ? value.substring(0, 8) + '...' + value.slice(-4) : '***';
 }
 
 /**
@@ -56,12 +80,32 @@ function isSiteSFRA(siteID) {
     return (httpClient.statusCode === 500);
 }
 
+/**
+ * Checks the CSRF token of a BM form post.
+ * @param {Object} res - Response
+ * @returns {boolean} - True if valid; otherwise the error response is set
+ */
+function isCsrfTokenValid(res) {
+    if (require('dw/web/CSRFProtection').validateRequest()) {
+        return true;
+    }
+    res.json({
+        error: true,
+        message: Resource.msg('error.csrf', 'stripebm', null)
+    });
+    return false;
+}
+
 server.get('QuickSetup', function (req, res, next) {
     res.render('/stripebm/quicksetup');
     next();
 });
 
 server.post('HandleStripeQuickSetup', function (req, res, next) {
+    if (!isCsrfTokenValid(res)) {
+        return next();
+    }
+
     var siteIDs = req.form.stripe_site_ids.split(',');
     var stripePrivateKey = req.form.stripe_private_key;
     var stripePublicKey = req.form.stripe_public_key;
@@ -107,9 +151,6 @@ server.post('HandleStripeQuickSetup', function (req, res, next) {
                 'review.closed',
                 'charge.succeeded',
                 'charge.failed',
-                'source.canceled',
-                'source.failed',
-                'source.chargeable',
                 'charge.refunded',
                 'payment_intent.succeeded',
                 'payment_intent.payment_failed',
@@ -138,8 +179,8 @@ server.post('HandleStripeQuickSetup', function (req, res, next) {
 
             resultOutput = resultOutput.concat('<br>Updated: stripeEnabled = ' + true);
             resultOutput = resultOutput.concat('<br>Updated: stripePublicKey = ' + stripePublicKey);
-            resultOutput = resultOutput.concat('<br>Updated: stripeApiKey = ' + stripePrivateKey);
-            resultOutput = resultOutput.concat('<br>Updated: stripeWebhookSigningSecret = ' + webHookSecretKey);
+            resultOutput = resultOutput.concat('<br>Updated: stripeApiKey = ' + maskSecret(stripePrivateKey));
+            resultOutput = resultOutput.concat('<br>Updated: stripeWebhookSigningSecret = ' + maskSecret(webHookSecretKey));
             resultOutput = resultOutput.concat('<br>Updated: stripeAllowedWebHookStatuses = ' + enabledEvents);
             resultOutput = resultOutput.concat('<br>Updated: stripeIsSFRA = ' + isSFRA);
             resultOutput = resultOutput.concat('<br>Updated: stripeAccountCountryCode = ' + countryCode);
@@ -169,6 +210,10 @@ server.get('PaymentsSetup', function (req, res, next) {
 });
 
 server.post('HandlePaymentsSetup', function (req, res, next) {
+    if (!isCsrfTokenValid(res)) {
+        return next();
+    }
+
     var stripeBmHelper = require('~/cartridge/scripts/helpers/stripeBmHelper');
 
     try {
@@ -211,6 +256,10 @@ server.get('PaymentsRefund', function (req, res, next) {
 });
 
 server.post('HandlePaymentsRefund', function (req, res, next) {
+    if (!isCsrfTokenValid(res)) {
+        return next();
+    }
+
     const orderNumber = req.form.stripe_order_number;
     const amountToRefund = req.form.stripe_amount_to_refund;
     const requestNonce = req.form.stripe_request_nonce;
@@ -272,7 +321,7 @@ server.post('HandlePaymentsRefund', function (req, res, next) {
             } else {
                 res.json({
                     error: true,
-                    message: JSON.stringify(refundResult)
+                    message: getStatusMessage('paymentsrefund.refundstatus', refundResult)
                 });
             }
 
@@ -303,7 +352,7 @@ server.post('HandlePaymentsRefund', function (req, res, next) {
                 } else {
                     res.json({
                         error: true,
-                        message: JSON.stringify(refundChargeResult)
+                        message: getStatusMessage('paymentsrefund.refundstatus', refundChargeResult)
                     });
                 }
                 return next();
@@ -333,6 +382,10 @@ server.get('PaymentsCapture', function (req, res, next) {
 });
 
 server.post('HandlePaymentsCapture', function (req, res, next) {
+    if (!isCsrfTokenValid(res)) {
+        return next();
+    }
+
     const orderNumber = req.form.stripe_order_number;
     const amountToCapture = req.form.stripe_amount_to_capture;
     const requestNonce = req.form.stripe_request_nonce;
@@ -394,7 +447,7 @@ server.post('HandlePaymentsCapture', function (req, res, next) {
             } else {
                 res.json({
                     error: true,
-                    message: JSON.stringify(captureResult)
+                    message: getStatusMessage('paymentscapture.capturestatus', captureResult)
                 });
             }
 
@@ -425,7 +478,7 @@ server.post('HandlePaymentsCapture', function (req, res, next) {
                 } else {
                     res.json({
                         error: true,
-                        message: JSON.stringify(captureChargeResult)
+                        message: getStatusMessage('paymentscapture.capturestatus', captureChargeResult)
                     });
                 }
                 return next();

@@ -20,12 +20,13 @@ var StripeAPMHelper = require('*/cartridge/scripts/stripe/helpers/paymentprocess
  * credit card payment instrument is created
  * @param {dw.order.Basket} basket Current users's basket
  * @param {Object} paymentInformation - the payment information
+ * @param {string} paymentMethodID - the selected payment method ID
  * @return {Object} returns an error object
  */
-function Handle(basket, paymentInformation) {
+function Handle(basket, paymentInformation, paymentMethodID) {
     var serverErrors = [];
 
-    var result = StripeAPMHelper.Handle({ Basket: basket });
+    var result = StripeAPMHelper.Handle({ Basket: basket, PaymentMethodID: paymentMethodID });
     if (result.errorMessage) {
         serverErrors.push(result.errorMessage);
     }

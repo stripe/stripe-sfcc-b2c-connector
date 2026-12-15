@@ -67,8 +67,13 @@
 					</span>
 				</div>
 			<iselse/>
-				<div class="payment-type"><isprint value="${dw.order.PaymentMgr.getPaymentMethod(paymentInstr.paymentMethod).name}" /></div>
-				<isminicreditcard card="${paymentInstr}" show_expiration="${false}"/>
+				<isset name="stripePaymentSummary" value="${require('*/cartridge/scripts/stripe/helpers/checkoutHelper').getPaymentMethodSummary(paymentInstr)}" scope="page" />
+				<isif condition="${stripePaymentSummary}">
+					<div class="payment-type"><isprint value="${stripePaymentSummary}" /></div>
+				<iselse/>
+					<div class="payment-type"><isprint value="${dw.order.PaymentMgr.getPaymentMethod(paymentInstr.paymentMethod).name}" /></div>
+					<isminicreditcard card="${paymentInstr}" show_expiration="${false}"/>
+				</isif>
 				<div class="payment-amount">
 					<span class="label">${Resource.msg('global.amount','locale',null)}:</span>
 					<span class="value"><isprint value="${paymentInstr.paymentTransaction.amount}"/></span>

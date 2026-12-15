@@ -55,11 +55,16 @@
 
 			<iscomment>Render All Payment Instruments</iscomment>
 			<isloop items="${Order.getPaymentInstruments()}" var="paymentInstr" status="piloopstate">
-				<div><isprint value="${dw.order.PaymentMgr.getPaymentMethod(paymentInstr.paymentMethod).name}" /></div>
-				<isif condition="${dw.order.PaymentInstrument.METHOD_GIFT_CERTIFICATE.equals(paymentInstr.paymentMethod)}">
-					<isprint value="${paymentInstr.maskedGiftCertificateCode}"/><br />
+				<isset name="stripePaymentSummary" value="${require('*/cartridge/scripts/stripe/helpers/checkoutHelper').getPaymentMethodSummary(paymentInstr)}" scope="page" />
+				<isif condition="${stripePaymentSummary}">
+					<div><isprint value="${stripePaymentSummary}" /></div>
+				<iselse/>
+					<div><isprint value="${dw.order.PaymentMgr.getPaymentMethod(paymentInstr.paymentMethod).name}" /></div>
+					<isif condition="${dw.order.PaymentInstrument.METHOD_GIFT_CERTIFICATE.equals(paymentInstr.paymentMethod)}">
+						<isprint value="${paymentInstr.maskedGiftCertificateCode}"/><br />
+					</isif>
+					<isminicreditcard card="${paymentInstr}" show_expiration="${false}"/>
 				</isif>
-				<isminicreditcard card="${paymentInstr}" show_expiration="${false}"/>
 				<div>
 					<span class="label">${Resource.msg('global.amount','locale',null)}:</span>
 					<span class="value"><isprint value="${paymentInstr.paymentTransaction.amount}"/></span>

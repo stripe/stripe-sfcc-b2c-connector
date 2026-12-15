@@ -1,0 +1,319 @@
+openapi: 3.0.3
+info:
+  title: Stripe Checkout
+  description: >-
+    Stripe checkout for headless storefronts (PWA Kit, Storefront Next): Element options, order submit,
+    return from Stripe and order failure. Orders are placed by the Stripe webhook job, as on SFRA.
+  version: 1.0.0
+paths:
+  /config:
+    get:
+      summary: Stripe.js configuration for the site.
+      operationId: getConfig
+      parameters:
+        - $ref: '#/components/parameters/siteId'
+      responses:
+        '200':
+          description: Stripe.js configuration.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Config'
+      security:
+        - ShopperToken: [c_stripe_checkout]
+  /baskets/{basketId}/payment-element-options:
+    post:
+      summary: >-
+        Payment Element options, or a Checkout Session in Checkout Sessions mode. POST because it can create
+        the shopper's Stripe customer, a Customer Session or a Checkout Session.
+      operationId: getPaymentElementOptions
+      parameters:
+        - $ref: '#/components/parameters/siteId'
+        - $ref: '#/components/parameters/basketId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ElementOptionsRequest'
+      responses:
+        '200':
+          description: Element options.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ElementOptions'
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      security:
+        - ShopperToken: [c_stripe_checkout]
+  /baskets/{basketId}/bank-transfer-element-options:
+    post:
+      summary: Bank Transfer Element options. POST because it can create the shopper's Stripe customer.
+      operationId: getBankTransferElementOptions
+      parameters:
+        - $ref: '#/components/parameters/siteId'
+        - $ref: '#/components/parameters/basketId'
+      responses:
+        '200':
+          description: Element options.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ElementOptions'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      security:
+        - ShopperToken: [c_stripe_checkout]
+  /baskets/{basketId}/submit:
+    post:
+      summary: >-
+        Creates the order, then the Payment Intent (confirmed with the Confirmation Token, or unconfirmed for
+        Express Checkout) or links the Checkout Session. The basket must have its addresses, email and
+        shipping method set through the Shopper Baskets API.
+      operationId: submitOrder
+      parameters:
+        - $ref: '#/components/parameters/siteId'
+        - $ref: '#/components/parameters/basketId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmitRequest'
+      responses:
+        '200':
+          description: Order created; confirm the payment with Stripe.js when clientSecret is returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmitResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+      security:
+        - ShopperToken: [c_stripe_checkout]
+  /orders/{orderNo}/fail:
+    post:
+      summary: >-
+        Fails an order whose payment could not be completed in the browser, unless its Payment Intent was paid
+        (kept is then true: show the confirmation page). The basket is reopened.
+      operationId: failOrder
+      parameters:
+        - $ref: '#/components/parameters/siteId'
+        - $ref: '#/components/parameters/orderNo'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FailOrderRequest'
+      responses:
+        '200':
+          description: Result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FailOrderResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+      security:
+        - ShopperToken: [c_stripe_checkout]
+  /orders/{orderNo}/return:
+    post:
+      summary: >-
+        Checks the payment after Stripe redirected the shopper back to the storefront (redirect payment methods,
+        3D Secure, Checkout Sessions). Fails the order if it was not paid (success is then false: the basket
+        is reopened). The order is placed by the webhook job.
+      operationId: handleReturn
+      parameters:
+        - $ref: '#/components/parameters/siteId'
+        - $ref: '#/components/parameters/orderNo'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReturnRequest'
+      responses:
+        '200':
+          description: Result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReturnResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/Error'
+      security:
+        - ShopperToken: [c_stripe_checkout]
+components:
+  parameters:
+    orderNo:
+      name: orderNo
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    siteId:
+      name: siteId
+      in: query
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    basketId:
+      name: basketId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+  responses:
+    Error:
+      description: Submit stopped; see type and detail.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Basket or order not found for this shopper.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Problem:
+      type: object
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        detail:
+          type: string
+    Config:
+      type: object
+      properties:
+        publicKey:
+          type: string
+        locale:
+          type: string
+        useCheckoutSessions:
+          type: boolean
+        billingDetailsCollection:
+          type: string
+          enum: [auto, never]
+        paymentElementLayout:
+          type: string
+        captureMethod:
+          type: string
+          enum: [automatic, manual]
+    ElementOptionsRequest:
+      type: object
+      properties:
+        returnUrl:
+          type: string
+          maxLength: 2000
+          description: >-
+            https storefront page Stripe redirects to after a Checkout Session payment; required in Checkout
+            Sessions mode. Stripe adds session_id.
+    ElementOptions:
+      type: object
+      additionalProperties: true
+      properties:
+        customerEmail:
+          type: string
+        paymentElementOptions:
+          type: object
+          additionalProperties: true
+        useCheckoutSessions:
+          type: boolean
+        checkoutSessionClientSecret:
+          type: string
+        checkoutElementsOptions:
+          type: object
+          additionalProperties: true
+    SubmitRequest:
+      type: object
+      properties:
+        paymentMethodId:
+          type: string
+          enum: [STRIPE_PAYMENT_ELEMENT, STRIPE_BANK_TRANSFER]
+          description: Not used for Express Checkout.
+        confirmationToken:
+          type: object
+          additionalProperties: true
+          description: Confirmation Token created by stripe.createConfirmationToken (Payment Element).
+        bankTransferPaymentMethod:
+          type: object
+          additionalProperties: true
+          description: Payment Method created by stripe.createPaymentMethod (Bank Transfer).
+        checkoutSessionId:
+          type: string
+          description: Checkout Session confirmed by Stripe.js (Checkout Sessions mode).
+        expressCheckout:
+          type: boolean
+          description: Express Checkout Element; the Payment Intent is created unconfirmed.
+    SubmitResponse:
+      type: object
+      properties:
+        orderNo:
+          type: string
+        orderToken:
+          type: string
+        clientSecret:
+          type: string
+        status:
+          type: string
+        billingAddress:
+          type: object
+          additionalProperties: true
+        shippingAddress:
+          type: object
+          additionalProperties: true
+    FailOrderRequest:
+      type: object
+      required: [orderToken]
+      properties:
+        orderToken:
+          type: string
+        errorMessage:
+          type: string
+    FailOrderResponse:
+      type: object
+      properties:
+        kept:
+          type: boolean
+    ReturnRequest:
+      type: object
+      required: [orderToken]
+      properties:
+        orderToken:
+          type: string
+    ReturnResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+          description: True if paid or still processing; show the confirmation page.
+        status:
+          type: string
+          description: Payment Intent or Checkout Session status.
+  securitySchemes:
+    ShopperToken:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://{shortCode}.api.commercecloud.salesforce.com/shopper/auth/v1/organizations/{organizationId}/oauth2/token
+          scopes:
+            c_stripe_checkout: Stripe checkout (Element options, order submit and failure)

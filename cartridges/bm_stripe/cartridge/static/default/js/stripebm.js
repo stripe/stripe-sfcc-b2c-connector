@@ -43,7 +43,11 @@ var submitPaymentOperationForm = (button, resultElementId) => {
             var response = JSON.parse(this.responseText);
             var result = document.getElementById(resultElementId);
             result.style.color = response.error ? '#ff0000' : '';
-            result.innerHTML = response.message;
+            if (response.error) {
+                result.textContent = response.message;
+            } else {
+                result.innerHTML = response.message;
+            }
 
             if (!response.error) {
                 // New nonce only after success: retries reuse the same idempotency key
@@ -96,7 +100,11 @@ ready(() => {
                     var response = JSON.parse(this.responseText);
                     var result = document.getElementById('quick-setup-result');
                     result.style.color = response.error ? '#ff0000' : '';
-                    result.innerHTML = response.message;
+                    if (response.error) {
+                        result.textContent = response.message;
+                    } else {
+                        result.innerHTML = response.message;
+                    }
                 }
             };
 
@@ -121,7 +129,7 @@ ready(() => {
                     if (response.error) {
                         var result = document.getElementById('payment-setup-result');
                         result.style.color = '#ff0000';
-                        result.innerHTML = response.message;
+                        result.textContent = response.message;
                     } else {
                         var a = document.createElement('a');
                         a.href = 'data:text/html;charset=utf-8,' + response.content;

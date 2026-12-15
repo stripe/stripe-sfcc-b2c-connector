@@ -25,7 +25,7 @@ function readStorage(key) {
 
 /**
  * Stores the order details read by redirectToCheckoutSummaryPage.
- * @param {Object} data - PaymentElementSubmitOrder or StripeQuickCheckout response
+ * @param {Object} data - CheckoutServices-PlaceOrder or StripeQuickCheckout response
  */
 function storeOrderDetails(data) {
     pageOrderDetails = {
@@ -45,12 +45,42 @@ function storeOrderDetails(data) {
 }
 
 /**
+ * Adds the order submitted from this page to FailOrder request data.
+ * @param {Object} data - Request data
+ * @returns {Object} - The same data with orderID and orderToken when known
+ */
+function addSubmittedOrder(data) {
+    // Only this page's order: a stored one may belong to an earlier checkout
+    if (pageOrderDetails.orderId && pageOrderDetails.orderToken) {
+        data.orderID = pageOrderDetails.orderId; // eslint-disable-line no-param-reassign
+        data.orderToken = pageOrderDetails.orderToken; // eslint-disable-line no-param-reassign
+    }
+    return data;
+}
+
+/**
+ * Removes the stored order details.
+ */
+function clearStoredOrderDetails() {
+    // The order token must not outlive the checkout
+    try {
+        ['stripe_pe_continueurl', 'stripe_pe_orderid', 'stripe_pe_ordertoken'].forEach(function (key) {
+            window.localStorage.removeItem(key);
+        });
+    } catch (e) {
+        // Storage blocked: nothing was stored
+    }
+}
+
+/**
  * Posts the stored order details to the order confirmation page.
  */
 function redirectToCheckoutSummaryPage() {
     var continueUrl = pageOrderDetails.continueUrl || readStorage('stripe_pe_continueurl');
     var orderId = pageOrderDetails.orderId || readStorage('stripe_pe_orderid');
     var orderToken = pageOrderDetails.orderToken || readStorage('stripe_pe_ordertoken');
+
+    clearStoredOrderDetails();
 
     if (continueUrl && orderId && orderToken) {
         var form = document.createElement('form');
@@ -109,7 +139,7 @@ function getBillingDetails(ownerEmail) {
             address: {
                 postal_code: document.querySelector('#dwfrm_billing input[name$="_postalCode"]') ? document.querySelector('#dwfrm_billing input[name$="_postalCode"]').value : '',
                 country: document.querySelector('#dwfrm_billing select[name$="_country"]') ? document.querySelector('#dwfrm_billing select[name$="_country"]').value : '',
-                state: document.querySelector('#dwfrm_billing select[name$="_stateCode"]') ? document.querySelector('#dwfrm_billing select[name$="_stateCode"]').value : '',
+                state: document.querySelector('#dwfrm_billing [name$="_stateCode"]') ? document.querySelector('#dwfrm_billing [name$="_stateCode"]').value : '',
                 city: document.querySelector('#dwfrm_billing input[name$="_city"]') ? document.querySelector('#dwfrm_billing input[name$="_city"]').value : '',
                 line1: document.querySelector('.billing-address input[name$="_address1"]') ? document.querySelector('.billing-address input[name$="_address1"]').value : '',
                 line2: document.querySelector('.billing-address input[name$="_address2"]') ? document.querySelector('.billing-address input[name$="_address2"]').value : ''
@@ -168,13 +198,36 @@ function getConfirmationBillingDetails() {
         return billingDetails;
     }
 
-    return removeEmptyBillingValues(billingDetails);
+    var details = removeEmptyBillingValues(billingDetails);
+
+    // 'auto' card Element shows country and postal code only: those win over the SFCC billing form
+    // Street, city and state still come from the form (AVS and Radar address checks need line1)
+    if (details.address) {
+        delete details.address.country;
+        delete details.address.postal_code;
+        if (!Object.keys(details.address).length) {
+            delete details.address;
+        }
+    }
+
+    // A phone without country code would override the one entered in the Element (e.g. MB WAY)
+    if (details.phone) {
+        var phone = details.phone.replace(/[\s().-]/g, '');
+        if (/^\+[1-9]\d{6,14}$/.test(phone)) {
+            details.phone = phone;
+        } else {
+            delete details.phone;
+        }
+    }
+
+    return details;
 }
 
 /**
  * Redirects to the billing page (same-origin http(s) URLs only).
+ * @param {string} [stage] - 'shipping' to open the shipping step instead
  */
-function redirectToBillingPage() {
+function redirectToBillingPage(stage) {
     var billingPageUrl = (stripeConfig.get('checkout').urls || {}).billingPage;
     var safeUrl = null;
 
@@ -183,6 +236,10 @@ function redirectToBillingPage() {
             var parsedUrl = new URL(billingPageUrl, window.location.href);
             if ((parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:')
                 && parsedUrl.origin === window.location.origin) {
+                // Only stages every SFRA version has ('customer' exists from SFRA 6)
+                if (stage === 'shipping') {
+                    parsedUrl.searchParams.set('stage', 'shipping');
+                }
                 safeUrl = parsedUrl.href;
             }
         } catch (e) {
@@ -219,8 +276,9 @@ function showCheckoutError(message) {
 /**
  * Redirects to the billing page and shows the error there.
  * @param {string} message - error message
+ * @param {string} [stage] - 'shipping' to open the shipping step instead
  */
-function redirectToBillingPageWithError(message) {
+function redirectToBillingPageWithError(message, stage) {
     if (message) {
         try {
             window.sessionStorage.setItem(CHECKOUT_ERROR_STORAGE_KEY, message);
@@ -229,7 +287,7 @@ function redirectToBillingPageWithError(message) {
         }
     }
 
-    redirectToBillingPage();
+    redirectToBillingPage(stage);
 }
 
 /**
@@ -259,10 +317,10 @@ function failCheckoutSessionOrder(error) {
         url: stripeConfig.get('checkout').urls.failOrder,
         method: 'POST',
         dataType: 'json',
-        data: {
+        data: addSubmittedOrder({
             csrf_token: $('[name="csrf_token"]').val(),
             errorMessage: errorMessage
-        }
+        })
     }).always(function () {
         redirectToBillingPageWithError(errorMessage);
     });
@@ -302,7 +360,9 @@ module.exports = {
     CHECKOUT_ERROR_STORAGE_KEY: CHECKOUT_ERROR_STORAGE_KEY,
     ready: ready,
     storeOrderDetails: storeOrderDetails,
+    addSubmittedOrder: addSubmittedOrder,
     redirectToCheckoutSummaryPage: redirectToCheckoutSummaryPage,
+    clearStoredOrderDetails: clearStoredOrderDetails,
     getBillingDetails: getBillingDetails,
     getFormatedBillingAddress: getFormatedBillingAddress,
     getConfirmationBillingDetails: getConfirmationBillingDetails,

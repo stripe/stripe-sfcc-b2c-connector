@@ -7,6 +7,7 @@
 
     <form class="stripe-payments-setup-form" id="stripe-payments-setup-form"
 		action="${URLUtils.url('StripeBM-HandlePaymentsSetup')}" method="POST">
+		<input type="hidden" name="${dw.web.CSRFProtection.getTokenName()}" value="${dw.web.CSRFProtection.generateToken()}" />
 
 	    <table width="100%" cellspacing="15" cellpadding="0" border="0">
 			<tbody>

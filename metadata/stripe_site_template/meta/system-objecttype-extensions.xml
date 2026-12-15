@@ -94,10 +94,10 @@
             </attribute-definition>
             <attribute-definition attribute-id="stripeApiKey">
                 <display-name xml:lang="x-default">Stripe API Key</display-name>
-                <type>string</type>
+                <description xml:lang="x-default">Secret or restricted key, stored encrypted.</description>
+                <type>password</type>
                 <mandatory-flag>false</mandatory-flag>
                 <externally-managed-flag>false</externally-managed-flag>
-                <min-length>0</min-length>
             </attribute-definition>
             <attribute-definition attribute-id="stripeApiURL">
                 <display-name xml:lang="x-default">Stripe Api Url</display-name>
@@ -133,7 +133,7 @@
             </attribute-definition>
             <attribute-definition attribute-id="includeShippingDetailsInPaymentIntentPayload">
                 <display-name xml:lang="x-default">Include Shipping Details</display-name>
-                <description xml:lang="x-default">Enables or disables sending the shipping details in the payment intent payload</description>
+                <description xml:lang="x-default">Enables or disables sending the shipping details in the payment intent payload (Payment Element and Bank Transfer; Express Checkout payments get the wallet's address from Stripe.js)</description>
                 <type>boolean</type>
                 <mandatory-flag>false</mandatory-flag>
                 <externally-managed-flag>false</externally-managed-flag>
@@ -146,6 +146,27 @@
                 <mandatory-flag>false</mandatory-flag>
                 <externally-managed-flag>false</externally-managed-flag>
                 <min-length>0</min-length>
+            </attribute-definition>
+            <attribute-definition attribute-id="stripePaymentElementLayout">
+                <display-name xml:lang="x-default">Stripe Payment Element Layout</display-name>
+                <description xml:lang="x-default">Payment method layout of the Payment Element. Empty: Stripe's default.</description>
+                <type>enum-of-string</type>
+                <mandatory-flag>false</mandatory-flag>
+                <externally-managed-flag>false</externally-managed-flag>
+                <value-definitions>
+                    <value-definition>
+                        <display xml:lang="x-default">Auto (chosen by Stripe)</display>
+                        <value>auto</value>
+                    </value-definition>
+                    <value-definition>
+                        <display xml:lang="x-default">Tabs</display>
+                        <value>tabs</value>
+                    </value-definition>
+                    <value-definition>
+                        <display xml:lang="x-default">Accordion</display>
+                        <value>accordion</value>
+                    </value-definition>
+                </value-definitions>
             </attribute-definition>
             <attribute-definition attribute-id="stripeExpressCheckoutStyle">
                 <display-name xml:lang="x-default">Stripe Express Checkout Style</display-name>
@@ -165,10 +186,9 @@
             <attribute-definition attribute-id="stripeWebhookSigningSecret">
                 <display-name xml:lang="x-default">Stripe Webhook Signing Secret</display-name>
                 <description xml:lang="x-default">Stripe will sign webhook calls and pass a validation to SFCC. SFCC will validate the contents of the message via this key.</description>
-                <type>string</type>
+                <type>password</type>
                 <mandatory-flag>false</mandatory-flag>
                 <externally-managed-flag>false</externally-managed-flag>
-                <min-length>0</min-length>
             </attribute-definition>
             <attribute-definition attribute-id="stripeIsSFRA">
                 <display-name xml:lang="x-default">Is this SFRA instalation</display-name>
@@ -270,6 +290,14 @@
                 <externally-managed-flag>false</externally-managed-flag>
                 <default-value>false</default-value>
             </attribute-definition>
+            <attribute-definition attribute-id="stripeSendFailedOrderEmail">
+                <display-name xml:lang="x-default">Send 'order failed' email</display-name>
+                <description xml:lang="x-default">Sent by the webhook job when a payment fails or a Radar review closes as refunded or disputed. Disable if another system sends it, or use the app.stripe.email hook.</description>
+                <type>boolean</type>
+                <mandatory-flag>false</mandatory-flag>
+                <externally-managed-flag>false</externally-managed-flag>
+                <default-value>true</default-value>
+            </attribute-definition>
         </custom-attribute-definitions>
         <group-definitions>
             <attribute-group group-id="Stripe Configs">
@@ -285,6 +313,7 @@
                 <attribute attribute-id="stripeAllowedWebHookStatuses"/>
                 <attribute attribute-id="stripeEnabled"/>
                 <attribute attribute-id="stripeUpdateInvoiceOnRefundWebhook"/>
+                <attribute attribute-id="stripeSendFailedOrderEmail"/>
                 <attribute attribute-id="stripeApiVersion"/>
                 <attribute attribute-id="stripeAccountId"/>
                 <attribute attribute-id="stripeAccountType"/>
@@ -296,6 +325,7 @@
                 <display-name xml:lang="x-default">Stripe Payment Element And Express Checkout Configurations</display-name>
                 <attribute attribute-id="stripePaymentMethodsInBeta"/>
                 <attribute attribute-id="stripePaymentElementStyle"/>
+                <attribute attribute-id="stripePaymentElementLayout"/>
                 <attribute attribute-id="cvcRecollectionEnabled"/>
                 <attribute attribute-id="stripePaymentElementsSavePayments"/>
                 <attribute attribute-id="stripeExpressCheckoutProductPageEnabled"/>
@@ -427,6 +457,14 @@
                 <externally-managed-flag>false</externally-managed-flag>
                 <min-length>0</min-length>
             </attribute-definition>
+            <attribute-definition attribute-id="stripeOrderNumber">
+                <display-name xml:lang="x-default">Stripe Order Number</display-name>
+                <description xml:lang="x-default">Order number reserved for the basket's order (Checkout Session metadata), used when the order is created</description>
+                <type>string</type>
+                <mandatory-flag>false</mandatory-flag>
+                <externally-managed-flag>false</externally-managed-flag>
+                <min-length>0</min-length>
+            </attribute-definition>
             <attribute-definition attribute-id="stripeRiskLevel">
                 <display-name xml:lang="x-default">Stripe Risk Level</display-name>
                 <description xml:lang="x-default">Stripe Risk Level</description>
@@ -496,6 +534,20 @@
                 <externally-managed-flag>true</externally-managed-flag>
                 <min-length>0</min-length>
             </attribute-definition>
+            <attribute-definition attribute-id="stripePlaceOrderFailed">
+                <display-name xml:lang="x-default">Stripe: paid but could not be placed</display-name>
+                <description xml:lang="x-default">Set by the webhook job when the payment succeeded but OrderMgr.placeOrder failed. Manual review required.</description>
+                <type>boolean</type>
+                <mandatory-flag>false</mandatory-flag>
+                <externally-managed-flag>true</externally-managed-flag>
+            </attribute-definition>
+            <attribute-definition attribute-id="stripeFraudFlagged">
+                <display-name xml:lang="x-default">Stripe: fraud hook returned flag</display-name>
+                <description xml:lang="x-default">Set at submit when app.fraud.detection returned 'flag'. The webhook job places the order as NOT CONFIRMED.</description>
+                <type>boolean</type>
+                <mandatory-flag>false</mandatory-flag>
+                <externally-managed-flag>true</externally-managed-flag>
+            </attribute-definition>
         </custom-attribute-definitions>
         <group-definitions>
             <attribute-group group-id="Stripe Payment Intent">
@@ -507,6 +559,8 @@
                 <attribute attribute-id="stripeRiskLevel"/>
                 <attribute attribute-id="stripeRiskScore"/>
                 <attribute attribute-id="stripeCheckoutSessionID"/>
+                <attribute attribute-id="stripePlaceOrderFailed"/>
+                <attribute attribute-id="stripeFraudFlagged"/>
             </attribute-group>
         </group-definitions>
     </type-extension>

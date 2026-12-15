@@ -87,7 +87,7 @@ function getStripeServiceDefinition(apiKey) {
                     name: 'Stripe SFCCB2C',
                     partner_id: 'pp_partner_Fs71dOwRYXhmze',
                     url: 'https://docs.stripe.com/use-stripe-apps/salesforce-commerce-cloud',
-                    version: '24.1.2.' + framework
+                    version: '24.2.0.' + framework
                 }
             };
             // Idempotency keys only apply to POST requests. Callers that may repeat the same logical
@@ -161,6 +161,15 @@ function StripeServiceError(callResult) {
     var message = 'Stripe web service call failed';
     if (callResult && callResult.errorMessage) {
         message += ': ' + callResult.errorMessage;
+
+        try {
+            var body = JSON.parse(callResult.errorMessage);
+            if (body && body.error && body.error.message) {
+                message = body.error.message;
+            }
+        } catch (e) {
+            // Not JSON (timeout, HTML error page): keep the raw text
+        }
     }
 
     const err = new Error(message);

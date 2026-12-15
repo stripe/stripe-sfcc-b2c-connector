@@ -48,19 +48,20 @@ function getCheckoutConfig(basket) {
             paymentElementOptions: URLUtils.https('StripePaymentsAPM-GetPaymentElementOptions').toString(),
             bankTransferElementOptions: URLUtils.https('StripePaymentsAPM-GetBankTransferElementOptions').toString(),
             orderItems: URLUtils.https('StripePaymentsAPM-GetStripeOrderItems').toString(),
-            submitOrder: URLUtils.https('StripePaymentsAPM-PaymentElementSubmitOrder').toString(),
+            submitOrder: URLUtils.https('CheckoutServices-PlaceOrder').toString(),
             failOrder: URLUtils.https('StripePaymentsAPM-FailOrder').toString(),
+            updateCheckoutSession: URLUtils.https('StripePaymentsAPM-UpdateCheckoutSession').toString(),
             logError: URLUtils.https('StripePaymentsAPM-LogStripeErrorMessage').toString(),
             returnUrl: URLUtils.https('StripePaymentsAPM-HandleAPM').toString(),
             billingPage: URLUtils.url('Checkout-Begin', 'stage', 'payment').toString()
         },
         useCheckoutSessions: !!Site.getCustomPreferenceValue('stripeUseCheckoutSessions'),
         billingDetailsCollection: Site.getCustomPreferenceValue('stripeCollectBillingDetailsOnPaymentElement') ? 'auto' : 'never',
+        paymentElementLayout: require('*/cartridge/scripts/stripe/helpers/stripeHelper').getStripePaymentElementLayout(),
+        // No order number: it is reserved with the Checkout Session, not while the page renders
         order: {
             amount: stripeOrder.amount,
-            currency: stripeOrder.currency,
-            // Also reserves the order number used by createOrder
-            number: stripeCheckoutHelper.getNewStripeOrderNumber()
+            currency: stripeOrder.currency
         }
     };
 }

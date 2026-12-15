@@ -1,5 +1,40 @@
 # CHANGELOG
 
+## 24.2.0
+* Before importing the metadata, delete the 'stripeApiKey' and 'stripeWebhookSigningSecret' attribute definitions (Administration > Site Development > System Object Types > SitePreferences): both are now password preferences, and an import cannot change an attribute's type. Import the metadata, then run Stripe Quick Setup again (the stored values are deleted with the definitions)
+* Restricted API keys need the 'Events: Read' permission, otherwise webhooks are not stored
+* Enable the new status 'IGNORED' in the 'Stripe - Delete Custom Objects' job
+* SFRA: run 'npm run compile:js'. Remove the mini-cart Express Checkout code from your 'miniCart.js' (keep the 'stripeMinicartExpressCheckoutButton' include in 'miniCart.isml')
+* SFRA (breaking): 'StripePaymentsAPM-PaymentElementSubmitOrder' and 'COHelpers.validateBasketAndOrder' are removed. Stripe orders are submitted through 'CheckoutServices-PlaceOrder' (prepended): move customizations there. PlaceOrder appends don't run for Stripe orders; use the 'app.stripe.submitorder.*' hooks
+* SFRA (breaking): 'checkoutConfig.order.number' is removed from the 'stripe-checkout-config' block
+* SFRA (breaking): the connector mounts the mini-cart Express Checkout button ('stripe.minicartExpressCheckout.js'); its config id is now 'stripe-minicartExpressCheckout-config'
+* Removed: 'StripePaymentsAPM-GetCustomerEmail'
+* New cartridge 'int_stripe_scapi' for headless storefronts (PWA Kit, Storefront Next), cartridge path 'int_stripe_scapi:int_stripe_core'
+* New optional server hooks (see AGENTS.md): 'app.stripe.submitorder.validate' / 'response', 'app.stripe.order.placed' / 'paid' / 'failed' / 'refunded', 'app.stripe.email', 'app.stripe.webhook.event'. A hook that throws is logged ('stripe_hooks') and never stops checkout or the job. 'app.stripe.order.refunded' needs 'charge.refunded' in the webhook endpoint and in 'stripeAllowedWebHookStatuses'
+* SFRA client extension points: 'window.StripeSFCC.addFilter' ('elementsOptions', 'paymentElementOptions', 'submitOrderData') and the 'stripe:submitOrderResponse' event
+* SFRA: empty templates 'thirdPartyTabs.isml' and 'thirdPartyContent.isml' to add other payment methods without copying the Stripe templates
+* New site preferences 'stripePaymentElementLayout' (Auto, Tabs, Accordion) and 'stripeSendFailedOrderEmail' (default on)
+* 'app.fraud.detection' returning 'flag' sets 'stripeFraudFlagged'; the webhook job places the order as NOT CONFIRMED, as in base SFRA
+* New AGENTS.md: cartridge paths, flows, webhook statuses, hooks and extension points
+* Webhook job: a failing notification stays in 'PROCESS' for the next run instead of stopping the run (exit status 'FINISHED_WITH_WARNINGS'). Notifications are processed oldest first; those that cannot be processed get 'IGNORED'
+* Webhook job: a paid order that cannot be placed stays CREATED with 'stripePlaceOrderFailed' for manual review (it was failed). Failure events for placed or cancelled orders are ignored
+* Webhook job: a Radar review closed as refunded or disputed cancels a placed order (exported orders are marked not paid, with a note). An approved review marks the order PAID only when the payment is captured. Review events are handled by the site that created the Payment Intent
+* Webhook job: payment method details are saved for every payment method; an email error no longer fails the notification; no 'order failed' email for an order that was not failed
+* Risk level and score are saved at submit (the Stripe API no longer returns 'charges'); SiteGenesis also saves the payment method details
+* Order numbers: re-creating a Checkout Session no longer skips one. The reserved number is also kept on the new Basket attribute 'stripeOrderNumber'; SFRA Express Checkout orders use it ('COHelpers.createOrder' takes an optional { stripeExpressCheckout: true })
+* Checkout Sessions: the basket's open session is updated instead of replaced (page reload, shipping or coupon change), so the shopper's input in the Payment Element is kept. A new session is created when the currency, customer or return URL changed, when the session expires within 30 minutes, or when Stripe rejects the update (e.g. an older 'stripeApiVersion'). New route 'StripePaymentsAPM-UpdateCheckoutSession'
+* Place Order: when Stripe does not answer the payment request, the order stays CREATED for the webhook job (with a note) and the shopper is asked to check their email before ordering again. Headless: an error response when the Basket attribute 'stripeOrderNumber' is missing in Checkout Sessions mode; return URLs with a #fragment keep the session ID
+* SFRA checkout: payment errors are shown on the page; Place Order errors lead to the cart, the error page or the shipping step, as in base SFRA; when the total changes, the Elements are updated in place and keep the shopper's input
+* Express Checkout: the SFRA wallet opens immediately on click and loads shipping rates when it reports the address; addresses without line 2 and multi-word last names are saved correctly
+* Payment Element: 'captureMethod' is passed to Stripe.js (with manual capture, only methods that support it are shown); Checkout Sessions use 'stripePaymentElementStyle'; in billing details 'auto' mode the phone, country and postal code entered in the Element are kept. The Bank Transfer Element offers only bank transfer
+* Payment methods on the 'STRIPE_APM' processor are treated as Stripe methods whatever their ID ('checkoutHelper.isStripePaymentMethodID')
+* New Stripe Customers get 'preferred_locales' from the storefront locale
+* 'StripePaymentsAPM-FailOrder' identifies the order by the 'orderID' and 'orderToken' returned by Place Order, and cancels the failed order's open Checkout Session or Payment Intent
+* Business Manager: refund, capture and setup errors show Stripe's message instead of the raw JSON response
+* SFRA is detected from the cartridge path when 'stripeIsSFRA' is off
+* Code structure: shared submit flow 'submitOrderHelper' with the SFRA 'submitOrderAdapter'; new helpers 'paymentIntentPayloadHelper' and 'elementOptionsHelper'; the SFRA processor hook takes the payment method ID from 'CheckoutServices-SubmitPayment'
+* Fixes: 'FailOrder' with a gift certificate; Element options when the basket is gone; checkout script without the billing or summary buttons; 'hooks.json' references in 'app_stripe_core' and 'app_stripe_controllers'; webhook events the connector does not store; the Payment Intent payload reads only the current method's input
+
 ## 24.1.2
 * Checkout Sessions: the webhook job also checks the Checkout Session amount against the order total 
 * ISK and UGX amounts are sent to Stripe as two-decimal values (x100), as Stripe requires; they were 100x too small. Applies to checkout, BM refunds / captures and 'charge.refunded' order notes

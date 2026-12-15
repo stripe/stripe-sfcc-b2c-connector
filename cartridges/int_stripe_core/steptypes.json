@@ -48,6 +48,13 @@
                             "description": "Remove custom objects having status PENDING_CHARGE"
                         },
                         {
+                            "@name": "IGNORED",
+                            "@type": "boolean",
+                            "@required": "false",
+                            "@trim": "true",
+                            "description": "Remove custom objects having status IGNORED"
+                        },
+                        {
                             "@name": "MinAgeInDays",
                             "@type": "long",
                             "@required": "true",

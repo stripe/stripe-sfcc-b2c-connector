@@ -3,7 +3,9 @@
 var stripeOptions = {};
 var expressCheckoutElement;
 
-var stripe = Stripe(document.getElementById('stripePublicKey').value, stripeOptions);
+var stripeLocaleInput = document.getElementById('stripeLocale');
+var stripe = Stripe(document.getElementById('stripePublicKey').value,
+    stripeLocaleInput && stripeLocaleInput.value ? { locale: stripeLocaleInput.value } : {});
 
 var stripeOrderCurrencyInput = document.getElementById('stripe_order_currency') ? document.getElementById('stripe_order_currency').value.toLowerCase() : null;
 
@@ -11,8 +13,7 @@ if ($('#express-checkout-element').length) {
     var elements = stripe.elements({
         mode: 'setup',
         currency: stripeOrderCurrencyInput,
-        appearance: JSON.parse(document.getElementById('stripeExpressCheckoutAppearance').value),
-        capture_method: $('#stripeCaptureMethod').val(),
+        appearance: JSON.parse(document.getElementById('stripeExpressCheckoutAppearance').value)
     });
 }
 
@@ -98,7 +99,10 @@ function initStripeCheckoutExpress() {
     if ($('#express-checkout-element').length) {
         mountExpressCheckoutButton();
         elements.update({
-            mode: 'payment', amount: getAmountToDisplay()
+            mode: 'payment',
+            amount: getAmountToDisplay(),
+            // captureMethod applies to payment mode only; later updates keep it
+            captureMethod: $('#stripeCaptureMethod').val()
         });
 
         expressCheckoutElement.on('click', function (event) {
