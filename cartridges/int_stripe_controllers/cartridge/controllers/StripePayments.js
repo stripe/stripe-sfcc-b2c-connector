@@ -66,14 +66,16 @@ function failOrder() {
     } else {
         if (session.privacy.stripeOrderNumber) {
             var order = require('dw/order/OrderMgr').getOrder(session.privacy.stripeOrderNumber);
-            var paymentIntentId = order ? order.getPaymentInstruments()[0].getPaymentTransaction().transactionID : null;
+            // A gift certificate instrument can come first
+            var orderStripeInstrument = order ? checkoutHelper.getStripePaymentInstrument(order) : null;
+            var paymentIntentId = orderStripeInstrument ? orderStripeInstrument.getPaymentTransaction().transactionID : null;
 
             if (!empty(paymentIntentId)) {
                 var paymentIntent = stripeService.paymentIntents.retrieve(paymentIntentId);
 
                 // Set a cookie to authenticate customers for Link
                 if ((paymentIntent.status === 'succeeded' || paymentIntent.status === 'processing' || paymentIntent.status === 'requires_capture') && paymentIntent.payment_method) {
-                    var paymentMethod = stripeService.paymentMethods.retrieve(paymentIntent.payment_method);
+                    var paymentMethod = stripePaymentsHelper.retrievePaymentMethod(paymentIntent);
                     if (paymentMethod && paymentMethod.link && paymentMethod.link.persistent_token) {
                         var stripeCookie = new dw.web.Cookie('stripe.link.persistent_token', paymentMethod.link.persistent_token);
                         stripeCookie.setSecure(true);
@@ -428,12 +430,9 @@ function paymentElementSubmitOrder() {
              * if not, make a call to Stripe to create such id and save it as customer profile custom attribute
              */
             if (!customer.profile.custom.stripeCustomerID) {
-                var newStripeCustomerPayload = {
-                    email: customer.profile.email,
-                    name: customer.profile.firstName + ' ' + customer.profile.lastName
-                };
-                var newStripeCustomer = stripeService.customers.create(newStripeCustomerPayload,
-                    require('*/cartridge/scripts/stripe/helpers/idempotencyHelper').buildKey('customer', customer.profile.customerNo, newStripeCustomerPayload));
+                var newStripeCustomerPayload = checkoutHelper.getNewStripeCustomerPayload(customer.profile.email,
+                    customer.profile.firstName + ' ' + customer.profile.lastName);
+                var newStripeCustomer = checkoutHelper.createStripeCustomer(newStripeCustomerPayload, 'customer', customer.profile.customerNo);
 
                 Transaction.wrap(function () {
                     customer.profile.custom.stripeCustomerID = newStripeCustomer.id;
@@ -457,12 +456,26 @@ function paymentElementSubmitOrder() {
         createPaymentIntentPayload.metadata.order_id = order.orderNo;
         createPaymentIntentPayload.metadata.site_id = dw.system.Site.getCurrent().getID();
 
+        // Payment method details and risk outcome, saved on the order below
+        createPaymentIntentPayload.expand = ['payment_method', 'latest_charge'];
         var idempotencyHelper = require('*/cartridge/scripts/stripe/helpers/idempotencyHelper');
         var paymentIntentIdempotencyKey = idempotencyHelper.buildKey('pi-create', order.orderNo, createPaymentIntentPayload);
         var paymentIntent = idempotencyHelper.callWithRetry(function () {
             return stripeService.paymentIntents.create(createPaymentIntentPayload, paymentIntentIdempotencyKey);
         }, paymentIntentIdempotencyKey);
         checkoutHelper.linkPaymentIntentToOrder(order, paymentIntent, stripePaymentInstrument);
+
+        // Shown on the confirmation page only: the payment may already have succeeded, so this can't fail the order
+        try {
+            Transaction.wrap(function () {
+                if (paymentIntent.payment_method && typeof paymentIntent.payment_method === 'object') {
+                    checkoutHelper.savePaymentMethodDetails(stripePaymentInstrument, paymentIntent.payment_method,
+                        paymentIntent.payment_method.billing_details && paymentIntent.payment_method.billing_details.name);
+                }
+            });
+        } catch (detailsError) {
+            stripePaymentsHelper.LogStripeErrorMessage('StripePayments.PaymentElementSubmitOrder: payment method details not saved for order ' + order.orderNo + ': ' + detailsError.message);
+        }
 
         responsePayload.clientSecret = paymentIntent.client_secret;
         responsePayload.status = paymentIntent.status;
@@ -551,9 +564,6 @@ function expressCheckoutSubmitOrder() {
     COShipping.PrepareShipments(cart);
 
     var stripeShippingAddress = JSON.parse(request.httpParameterMap.shippingAddress.value);
-    var shippingName = request.httpParameterMap.shippingName.value.split(' ');
-    var shippingFirstName = shippingName[0];
-    var shippingLastname = shippingName[1];
 
     var shipment = cart.object.defaultShipment;
 
@@ -570,14 +580,7 @@ function expressCheckoutSubmitOrder() {
             shippingAddress = shipment.createShippingAddress();
         }
 
-        shippingAddress.setFirstName(shippingFirstName);
-        shippingAddress.setLastName(shippingLastname);
-        shippingAddress.setAddress1(stripeShippingAddress.line1);
-        shippingAddress.setAddress2(stripeShippingAddress.line2);
-        shippingAddress.setCity(stripeShippingAddress.city);
-        shippingAddress.setPostalCode(stripeShippingAddress.postal_code);
-        shippingAddress.setCountryCode(stripeShippingAddress.country);
-        shippingAddress.setStateCode(stripeShippingAddress.state || null);
+        checkoutHelper.setWalletAddress(shippingAddress, stripeShippingAddress, request.httpParameterMap.shippingName.value);
 
         if (request.httpParameterMap.phone.value) {
             shippingAddress.setPhone(request.httpParameterMap.phone.value);
@@ -585,9 +588,6 @@ function expressCheckoutSubmitOrder() {
     });
 
     var stripeBillingAddress = JSON.parse(request.httpParameterMap.billingAddress.value);
-    var billingName = request.httpParameterMap.billingName.value.split(' ');
-    var billingFirstName = billingName[0];
-    var billingLastName = billingName[1];
     // The wallet's billing details replace a billing address already on the basket
     var billingAddress = cart.object.billingAddress;
 
@@ -596,14 +596,7 @@ function expressCheckoutSubmitOrder() {
             billingAddress = cart.object.createBillingAddress();
         }
 
-        billingAddress.setFirstName(billingFirstName);
-        billingAddress.setLastName(billingLastName);
-        billingAddress.setAddress1(stripeBillingAddress.line1);
-        billingAddress.setAddress2(stripeBillingAddress.line2);
-        billingAddress.setCity(stripeBillingAddress.city);
-        billingAddress.setPostalCode(stripeBillingAddress.postal_code);
-        billingAddress.setStateCode(stripeBillingAddress.state || null);
-        billingAddress.setCountryCode(stripeBillingAddress.country);
+        checkoutHelper.setWalletAddress(billingAddress, stripeBillingAddress, request.httpParameterMap.billingName.value);
 
         if (request.httpParameterMap.phone.value) {
             billingAddress.setPhone(request.httpParameterMap.phone.value);
@@ -786,12 +779,9 @@ function expressCheckoutSubmitOrder() {
              * if not, make a call to Stripe to create such id and save it as customer profile custom attribute
              */
             if (!customer.profile.custom.stripeCustomerID) {
-                var newStripeCustomerPayload = {
-                    email: customer.profile.email,
-                    name: customer.profile.firstName + ' ' + customer.profile.lastName
-                };
-                var newStripeCustomer = stripeService.customers.create(newStripeCustomerPayload,
-                    require('*/cartridge/scripts/stripe/helpers/idempotencyHelper').buildKey('customer', customer.profile.customerNo, newStripeCustomerPayload));
+                var newStripeCustomerPayload = checkoutHelper.getNewStripeCustomerPayload(customer.profile.email,
+                    customer.profile.firstName + ' ' + customer.profile.lastName);
+                var newStripeCustomer = checkoutHelper.createStripeCustomer(newStripeCustomerPayload, 'customer', customer.profile.customerNo);
 
                 Transaction.wrap(function () {
                     customer.profile.custom.stripeCustomerID = newStripeCustomer.id;

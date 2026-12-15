@@ -5,12 +5,8 @@
 
 <isif condition="${stripeEnabled && isStripeExpressCheckoutMinicartEnabled && stripePublicKey}">
     <isset name="clientConfigHelper" value="${require('*/cartridge/scripts/stripe/clientConfigHelper')}" scope="page" />
-    <script type="application/json" id="stripe-expressCheckout-config"><isprint value="${clientConfigHelper.toScriptJson(clientConfigHelper.getExpressCheckoutConfig(dw.order.BasketMgr.getCurrentBasket()))}" encoding="off" /></script>
-
-    <isscript>
-        var assets = require('*/cartridge/scripts/assets.js');
-        assets.addJs('/js/stripe.expressCheckout.js');
-    </isscript>
+    <iscomment>Read by stripe.minicartExpressCheckout.js (loaded by loadStripe.isml) each time the popover is rendered</iscomment>
+    <script type="application/json" id="stripe-minicartExpressCheckout-config"><isprint value="${clientConfigHelper.toScriptJson(clientConfigHelper.getExpressCheckoutConfig(dw.order.BasketMgr.getCurrentBasket()))}" encoding="off" /></script>
 
     <div id="express-checkout-element-minicart" style="margin-top: 10px"></div>
     <input type="hidden" name="${dw.web.CSRFProtection.getTokenName()}" value="${dw.web.CSRFProtection.generateToken()}" />

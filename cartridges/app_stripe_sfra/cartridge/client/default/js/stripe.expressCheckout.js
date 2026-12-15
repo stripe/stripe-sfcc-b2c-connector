@@ -1,25 +1,11 @@
 'use strict';
 
+/* global $ */
+
 var baseDetail = require('base/product/detail');
 var stripeConfig = require('./stripe/config');
-var helpers = require('./helpers');
-var baseConfig = stripeConfig.get('base');
+var expressCheckoutElement = require('./stripe/expressCheckoutElement');
 var expressCheckoutConfig = stripeConfig.get('expressCheckout');
-var stripeOptions = {};
-var expressCheckoutElement;
-
-if (baseConfig.locale) {
-    stripeOptions.locale = baseConfig.locale;
-}
-
-var stripe = Stripe(baseConfig.publicKey, stripeOptions);
-
-var elements = stripe.elements({
-    mode: 'setup',
-    currency: expressCheckoutConfig.order.currency.toLowerCase(),
-    appearance: expressCheckoutConfig.appearance,
-    capture_method: expressCheckoutConfig.captureMethod,
-});
 
 /**
  * Estimtes The amount to be displayed when initialising the ECE
@@ -40,14 +26,6 @@ function getAmountToDisplay(product, shippingCost) {
     var basketValue = parseInt(expressCheckoutConfig.order.amount, 10);
 
     return basketValue;
-}
-
-/**
- * Mounts ECE Element
- */
-function mountExpressCheckoutButton() {
-    expressCheckoutElement = elements.create('expressCheckout');
-    expressCheckoutElement.mount('#express-checkout-element');
 }
 
 /**
@@ -125,141 +103,6 @@ function getProductData(payload) {
 }
 
 /**
- * Initialise Stripe ECE events
- */
-function initStripeCheckoutExpress() {
-    mountExpressCheckoutButton();
-
-    elements.update({
-        mode: 'payment', amount: getAmountToDisplay()
-    });
-
-    expressCheckoutElement.on('click', function (event) {
-        var bodyData = getProductData();
-
-        $.ajax({
-            url: expressCheckoutConfig.urls.shippingOptions,
-            method: 'GET',
-            data: bodyData,
-            success: function(data) {
-                elements.update({
-                    mode: 'payment', amount: data.cartTotal
-                });
-
-                event.resolve({
-                    emailRequired: true,
-                    phoneNumberRequired: true,
-                    shippingAddressRequired: true,
-                    shippingRates: data.shippingMethods
-                });
-            }
-        });
-    });
-
-    expressCheckoutElement.on('shippingratechange', function (event) {
-        var bodyData = getProductData();
-
-        bodyData.selectedShippingRateId = event.shippingRate.id;
-
-        $.ajax({
-            url: expressCheckoutConfig.urls.shippingOptions,
-            method: 'GET',
-            data: bodyData,
-            success: function(data) {
-                elements.update({
-                    amount: data.cartTotal
-                });
-
-                event.resolve();
-            }
-        });
-    });
-
-    expressCheckoutElement.on('shippingaddresschange', function (event) {
-        var bodyData = getProductData();
-        bodyData.shippingAddress = JSON.stringify(event.address);
-        bodyData.shippingName = event.name;
-        $.ajax({
-            url: expressCheckoutConfig.urls.shippingOptions,
-            method: 'GET',
-            data: bodyData,
-            success: function(data) {
-                elements.update({
-                    mode: 'payment', amount: data.cartTotal
-                });
-
-                event.resolve({
-                    shippingRates: data.shippingMethods
-                });
-            }
-        });
-    });
-
-    expressCheckoutElement.on('confirm', function (event) {
-        var stripeReturnURL = expressCheckoutConfig.urls.returnUrl;
-        var payloadData = getProductData();
-
-        payloadData.billingAddress = JSON.stringify(event.billingDetails.address);
-        payloadData.shippingAddress = JSON.stringify(event.shippingAddress.address);
-        payloadData.csrf_token = $('[name="csrf_token"]').val();
-        payloadData.billingName = event.billingDetails.name;
-        payloadData.shippingName = event.shippingAddress.name;
-        payloadData.email = event.billingDetails.email;
-        payloadData.phone = event.billingDetails.phone;
-        payloadData.selectedShippingRateId = event.shippingRate.id;
-
-        elements.submit().then(function (result) {
-            if (result.error) {
-                return;
-            }
-            $.ajax({
-                url: expressCheckoutConfig.urls.quickCheckout,
-                method: 'POST',
-                data: payloadData,
-                success: function (data) {
-                    helpers.storeOrderDetails(data);
-                    stripe.confirmPayment({
-                        elements: elements,
-                        clientSecret: data.clientSecret,
-                        confirmParams: {
-                            // Make sure to change this to your payment completion page
-                            return_url: stripeReturnURL
-                        }
-                    }
-                    ).then(function (response) {
-                        if (response.error) {
-                            $.ajax({
-                                url: expressCheckoutConfig.urls.logError,
-                                method: 'POST',
-                                dataType: 'json',
-                                data: {
-                                    csrf_token: $('[name="csrf_token"]').val(),
-                                    msg: 'UPE stripe.confirmPayment Error ' + JSON.stringify(response.error)
-                                }
-                            }).done(function () {
-                                $.spinner().start();
-
-                                $.ajax({
-                                    url: expressCheckoutConfig.urls.failOrder,
-                                    method: 'POST',
-                                    dataType: 'json',
-                                    data: {
-                                        csrf_token: $('[name="csrf_token"]').val()
-                                    }
-                                }).done(function () {
-                                    window.location.reload();
-                                });
-                                $.spinner().stop();
-                            });
-                        }
-                    });
-                }
-            });
-        });
-    });
-}
-
-/**
  * Updates Add To Cart Button and ECE
  */
 function updateAddToCart() {
@@ -287,6 +130,15 @@ var ready = function (callback) {
 };
 
 ready(function () {
-    initStripeCheckoutExpress();
+    // The template loads this script also when the button is not shown
+    if (document.getElementById('express-checkout-element')) {
+        expressCheckoutElement.mount({
+            selector: '#express-checkout-element',
+            baseConfig: stripeConfig.get('base'),
+            config: expressCheckoutConfig,
+            getAmount: getAmountToDisplay,
+            getProductData: getProductData
+        });
+    }
     updateAddToCart();
 });

@@ -1,0 +1,34 @@
+{
+    "endpoints": [
+        {
+            "endpoint": "getConfig",
+            "schema": "schema.yaml",
+            "implementation": "stripeCheckout"
+        },
+        {
+            "endpoint": "getPaymentElementOptions",
+            "schema": "schema.yaml",
+            "implementation": "stripeCheckout"
+        },
+        {
+            "endpoint": "getBankTransferElementOptions",
+            "schema": "schema.yaml",
+            "implementation": "stripeCheckout"
+        },
+        {
+            "endpoint": "submitOrder",
+            "schema": "schema.yaml",
+            "implementation": "stripeCheckout"
+        },
+        {
+            "endpoint": "failOrder",
+            "schema": "schema.yaml",
+            "implementation": "stripeCheckout"
+        },
+        {
+            "endpoint": "handleReturn",
+            "schema": "schema.yaml",
+            "implementation": "stripeCheckout"
+        }
+    ]
+}

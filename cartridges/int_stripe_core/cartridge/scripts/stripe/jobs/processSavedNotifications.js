@@ -17,16 +17,9 @@ const Money = require('dw/value/Money');
 
 const stripeLogger = Logger.getLogger('stripe_payments_job', 'stripe');
 const logger = Logger.getLogger('Stripe', 'stripe');
+const stripeHooks = require('*/cartridge/scripts/stripe/helpers/stripeHooks');
 
 const NOTIFICATIONS_CUSTOM_OBJECT_TYPE = 'StripeWebhookNotifications';
-
-/**
-* checks if SFRA options is enabled from Site Prefs
-* @returns {bool} if SFRA is enabled
-*/
-function isSFRA() {
-    return Site.current.getCustomPreferenceValue('stripeIsSFRA');
-}
 
 /**
 * checks if Update SFCC Invoice on Stripe charge.refunded Webhook notification options is enabled from Site Prefs
@@ -66,6 +59,92 @@ function sendMail(order, templateName, subject) {
     mail.setContent(content, 'text/html', 'UTF-8');
 
     return mail.send();
+}
+
+/**
+ * Parses the Stripe event stored on a notification.
+ * @param {dw.object.CustomObject} stripeNotificationObject - Notification CO
+ * @returns {Object|null} - Stripe event, or null if unreadable
+ */
+function parseEvent(stripeNotificationObject) {
+    try {
+        return JSON.parse(stripeNotificationObject.custom.stripeWebhookData);
+    } catch (e) {
+        return null;
+    }
+}
+
+/**
+ * Lets an app.stripe.webhook.event hook process a notification instead of the connector.
+ * @param {dw.object.CustomObject} stripeNotificationObject - Notification CO
+ * @returns {boolean} - True if the hook handled it (CO set to PROCESSED)
+ */
+function isHandledByHook(stripeNotificationObject) {
+    if (!stripeHooks.decide('app.stripe.webhook.event', 'beforeProcess', stripeNotificationObject, parseEvent(stripeNotificationObject)).handled) {
+        return false;
+    }
+
+    Transaction.wrap(function () {
+        stripeNotificationObject.custom.processingStatus = 'PROCESSED'; // eslint-disable-line no-param-reassign
+    });
+    stripeLogger.info('Notification {0} ({1}) processed by an app.stripe.webhook.event hook',
+        stripeNotificationObject.custom.stripeEventId, stripeNotificationObject.custom.stripeType);
+    return true;
+}
+
+/**
+ * Marks a notification the job cannot process, so later runs stop querying it.
+ * @param {dw.object.CustomObject} stripeNotificationObject - Notification CO
+ * @param {string} reason - Logged reason
+ * @param {boolean} [ownSiteOnly] - Only if the notification names this site
+ */
+function ignoreNotification(stripeNotificationObject, reason, ownSiteOnly) {
+    const eventId = stripeNotificationObject.custom.stripeEventId;
+
+    // Notifications are shared by all sites: without a site ID, another site's job may own it
+    if (ownSiteOnly && stripeNotificationObject.custom.siteId !== Site.getCurrent().getID()) {
+        stripeLogger.info('Notification {0} left in PROCESS for other sites: {1}', eventId, reason);
+        return;
+    }
+
+    try {
+        Transaction.wrap(function () {
+            stripeNotificationObject.custom.processingStatus = 'IGNORED'; // eslint-disable-line no-param-reassign
+        });
+        stripeLogger.info('Notification {0} ({1}) ignored: {2}', eventId, stripeNotificationObject.custom.stripeType, reason);
+    } catch (e) {
+        logger.warn('Could not set notification {0} to IGNORED (is the metadata imported?): {1}', eventId, e.message);
+        return;
+    }
+
+    stripeHooks.notify('app.stripe.webhook.event', 'onUnhandledEvent', stripeNotificationObject,
+        parseEvent(stripeNotificationObject), { reason: reason });
+}
+
+/**
+ * Sends the order failed email, unless disabled or sent by an app.stripe.email hook.
+ * @param {dw.order.Order} order - Failed or cancelled order
+ * @param {Object} event - Stripe event
+ * @param {string} reason - payment_failed or review_closed
+ * @returns {boolean} - True if the connector sent the email
+ */
+function sendOrderFailedEmail(order, event, reason) {
+    if (stripeHooks.decide('app.stripe.email', 'sendOrderFailed', order, event, { reason: reason }).handled) {
+        stripeLogger.info('Order failed email for order {0} handled by the app.stripe.email hook', order.orderNo);
+        return false;
+    }
+
+    // null when the metadata is not imported: keeps sending
+    if (Site.current.getCustomPreferenceValue('stripeSendFailedOrderEmail') === false) {
+        return false;
+    }
+
+    try {
+        return sendMail(order, 'stripe/mail/orderfailed', Resource.msg('order.orderfailed-email.001', 'stripe', null)).status === Status.OK;
+    } catch (e) {
+        logger.error('Order failed email for order {0} failed: {1}', order.orderNo, e.message);
+        return false;
+    }
 }
 
 /**
@@ -201,6 +280,16 @@ function failOrder(stripeNotificationObject, order) {
         return;
     }
 
+    // Only CREATED orders can be failed: a late failure (e.g. an earlier declined attempt) must not email the shopper
+    if (order.status.value !== Order.ORDER_STATUS_CREATED) {
+        Transaction.wrap(function () {
+            order.addNote('Stripe Processing Job Note', 'Payment failure notification ' + stripeNotificationObject.custom.stripeEventId + ' ignored: the order is already placed or cancelled.');
+            stripeNotificationObject.custom.processingStatus = 'PROCESSED'; // eslint-disable-line
+        });
+        stripeLogger.info('Payment failure notification {0} ignored for order {1} in status {2}', stripeNotificationObject.custom.stripeEventId, order.orderNo, order.status.displayValue);
+        return;
+    }
+
     var chargeJSON = JSON.parse(stripeNotificationObject.custom.stripeWebhookData);
     var failedDetailsForOrder = {
         failure_code: chargeJSON.data.object.failure_code ? chargeJSON.data.object.failure_code : '',
@@ -209,7 +298,7 @@ function failOrder(stripeNotificationObject, order) {
         outcome: chargeJSON.data.object.outcome ? chargeJSON.data.object.outcome : ''
     };
 
-    Transaction.wrap(function () {
+    var orderFailed = Transaction.wrap(function () {
         order.addNote('Stripe Processing Job Note(failed details)', JSON.stringify(failedDetailsForOrder));
         var failStatus = OrderMgr.failOrder(order, true);
         if (failStatus.isError()) {
@@ -220,13 +309,18 @@ function failOrder(stripeNotificationObject, order) {
         }
 
         stripeNotificationObject.custom.processingStatus = 'FAIL_OR_CANCEL';  // eslint-disable-line
+        return !failStatus.isError();
     });
 
     require('*/cartridge/scripts/stripe/helpers/checkoutHelper').cancelBankTransferPaymentIntent(order);
 
-    var statusMail = sendMail(order, 'stripe/mail/orderfailed', Resource.msg('order.orderfailed-email.001', 'stripe', null));
+    var emailSent = false;
+    if (orderFailed) {
+        stripeHooks.notify('app.stripe.order.failed', 'onOrderFailed', order, chargeJSON, { reason: 'payment_failed' });
+        emailSent = sendOrderFailedEmail(order, chargeJSON, 'payment_failed');
+    }
 
-    stripeLogger.info('\nSuccessfully proccesed CO with event id: {0}, source id: {1}, updated SFCC order status to "FAILED". Set up CO processingStatus to {2}, email send - {3}', stripeNotificationObject.custom.stripeEventId, stripeNotificationObject.custom.stripeSourceId, 'FAIL_OR_CANCEL', statusMail.status === Status.OK ? 'true' : 'false');
+    stripeLogger.info('\nSuccessfully proccesed CO with event id: {0}, source id: {1}, updated SFCC order status to "FAILED". Set up CO processingStatus to {2}, email send - {3}', stripeNotificationObject.custom.stripeEventId, stripeNotificationObject.custom.stripeSourceId, 'FAIL_OR_CANCEL', emailSent);
 }
 
 /**
@@ -264,15 +358,31 @@ function confirmPaidOrder(stripeNotificationObject, order, paymentReceived) {
     }
 
     if (!isPlaced) {
+        // Already flagged by the other event of this payment (charge.succeeded / payment_intent.succeeded)
+        if (order.custom.stripePlaceOrderFailed) {
+            return false;
+        }
+
         var placeOrderStatus = OrderMgr.placeOrder(order);
         if (placeOrderStatus.isError()) {
-            OrderMgr.failOrder(order, true);
-            stripeLogger.info('An error occured durring place order: {0}, error message: {1}', order.orderNo, placeOrderStatus.message);
+            // The payment succeeded: keep the order for manual review instead of failing it
+            order.addNote('Stripe Processing Job Note', 'Payment notification ' + stripeNotificationObject.custom.stripeEventId + ' received but the order could not be placed: ' + placeOrderStatus.message + '. Manual review required.');
+            try {
+                order.custom.stripePlaceOrderFailed = true; // eslint-disable-line no-param-reassign
+            } catch (e) {
+                logger.warn('Could not set stripePlaceOrderFailed (is the metadata imported?): {0}', e.message);
+            }
+            logger.error('Order {0} was paid (event {1}) but could not be placed: {2}', order.orderNo, stripeNotificationObject.custom.stripeEventId, placeOrderStatus.message);
             return false;
         }
     }
 
-    order.setConfirmationStatus(Order.CONFIRMATION_STATUS_CONFIRMED);
+    // Fraud hook returned 'flag' at submit: placed as not confirmed and confirmed after review, as in base SFRA
+    if (!order.custom.stripeFraudFlagged) {
+        order.setConfirmationStatus(Order.CONFIRMATION_STATUS_CONFIRMED);
+    } else if (!isPlaced) {
+        order.setConfirmationStatus(Order.CONFIRMATION_STATUS_NOTCONFIRMED);
+    }
     if (markPaid) {
         order.setPaymentStatus(Order.PAYMENT_STATUS_PAID);
     }
@@ -286,6 +396,33 @@ function confirmPaidOrder(stripeNotificationObject, order, paymentReceived) {
 }
 
 /**
+ * Sends the order confirmation email.
+ * @param {dw.order.Order} order - Placed order
+ * @param {Object} event - Stripe event
+ * @returns {boolean} - True if the email was sent
+ */
+function sendOrderConfirmationEmail(order, event) {
+    if (stripeHooks.decide('app.stripe.email', 'sendOrderConfirmation', order, event).handled) {
+        stripeLogger.info('Order confirmation email for order {0} handled by the app.stripe.email hook', order.orderNo);
+        return true;
+    }
+
+    try {
+        if (require('*/cartridge/scripts/stripe/helpers/stripeHelper').isSFRA()) {
+            var customerLocaleID = order.getCustomerLocaleID();
+            require('*/cartridge/scripts/checkout/checkoutHelpers').sendConfirmationEmail(order, customerLocaleID || 'default');
+            return true; // SFRA returns no status
+        }
+
+        return sendMail(order, 'mail/orderconfirmation', Resource.msg('order.orderconfirmation-email.001', 'order', null)).status === Status.OK;
+    } catch (e) {
+        // The order is already placed and the notification processed
+        logger.error('Order confirmation email for order {0} failed: {1}', order.orderNo, e.message);
+        return false;
+    }
+}
+
+/**
  * Places an order.
  *
  * @param {dw.object.CustomObject} stripeNotificationObject - Notification CO
@@ -296,15 +433,12 @@ function confirmPaidOrder(stripeNotificationObject, order, paymentReceived) {
 function placeOrder(stripeNotificationObject, order, stripePaymentInstrument, paymentReceived) { // eslint-disable-line
     var chargeJSON = JSON.parse(stripeNotificationObject.custom.stripeWebhookData);
 
-    // add card info (if any) to payment instrument for Stripe payment element
+    // Payment method details (if any) of the charge, on the order's Stripe instrument
     try {
-        const stripePEPaymentInstruments = order.getPaymentInstruments('STRIPE_PAYMENT_ELEMENT');
-        const stripePEPaymentInstrument = stripePEPaymentInstruments.length && stripePEPaymentInstruments[0];
-
-        if (stripePEPaymentInstrument && chargeJSON && chargeJSON.data && chargeJSON.data.object && chargeJSON.data.object.payment_method_details) {
+        if (stripePaymentInstrument && chargeJSON && chargeJSON.data && chargeJSON.data.object && chargeJSON.data.object.payment_method_details) {
             Transaction.wrap(function () {
                 require('*/cartridge/scripts/stripe/helpers/checkoutHelper').savePaymentMethodDetails(
-                    stripePEPaymentInstrument,
+                    stripePaymentInstrument,
                     chargeJSON.data.object.payment_method_details,
                     chargeJSON.data.object.billing_details && chargeJSON.data.object.billing_details.name
                 );
@@ -321,11 +455,11 @@ function placeOrder(stripeNotificationObject, order, stripePaymentInstrument, pa
 
         if (stripeChargeOutcomeData && stripeChargeOutcomeData.risk_score !== null && stripeChargeOutcomeData.risk_score !== undefined) {
             Transaction.wrap(function () {
-                order.custom.stripeRiskScore = chargeJSON.data.object.outcome.risk_score;
+                order.custom.stripeRiskScore = String(chargeJSON.data.object.outcome.risk_score); // string attribute
             });
         }
     } catch (e) {
-        logger.error('Error writing stripePEPaymentInstrument: {0}', e.message);
+        logger.error('Error saving payment method details or risk outcome for order {0}: {1}', order.orderNo, e.message);
     }
 
     const wasPlaced = isOrderPlaced(order);
@@ -348,26 +482,18 @@ function placeOrder(stripeNotificationObject, order, stripePaymentInstrument, pa
 
     // Already placed earlier (e.g. authorized, now captured): the confirmation email was sent then
     if (wasPlaced) {
+        stripeHooks.notify('app.stripe.order.paid', 'onOrderPaid', order, chargeJSON);
         stripeLogger.info('CO with event id: {0} processed, order {1} marked as paid', stripeNotificationObject.custom.stripeEventId, order.orderNo);
         return;
     }
 
-    const stripeCheckoutHelper = require('*/cartridge/scripts/stripe/helpers/checkoutHelper');
-    var isAPMOrder = stripeCheckoutHelper.isAPMOrder(order);
-    if (isAPMOrder) {
-        var statusMail = true;
-        if (isSFRA()) {
-            var COHelpers = require('*/cartridge/scripts/checkout/checkoutHelpers');
-            var customerLocaleID = order.getCustomerLocaleID();
-            COHelpers.sendConfirmationEmail(order, customerLocaleID ? customerLocaleID : 'default'); // eslint-disable-line
-        } else {
-            statusMail = sendMail(order, 'mail/orderconfirmation', Resource.msg('order.orderconfirmation-email.001', 'order', null));
-        }
+    stripeHooks.notify('app.stripe.order.placed', 'onOrderPlaced', order, chargeJSON,
+        { paid: order.paymentStatus.value === Order.PAYMENT_STATUS_PAID });
 
-        stripeLogger.info('Successfully proccesed CO with event id: {0}, source id: {1} , updated SFCC order status to "EXPORT_STATUS_READY". Set up CO processingStatus to {2}, email send - {3}', stripeNotificationObject.custom.stripeEventId, stripeNotificationObject.custom.stripeSourceId, 'PROCESSED', statusMail.status === Status.OK ? 'true' : 'false');
-    } else {
-        stripeLogger.info('Successfully proccesed CO with event id: {0}, source id: {1} , updated SFCC order status to "EXPORT_STATUS_READY". Set up CO processingStatus to {2}, email Not sent', stripeNotificationObject.custom.stripeEventId, stripeNotificationObject.custom.stripeSourceId, 'PROCESSED');
-    }
+    // processNotificationObject only gets here for orders with a STRIPE_APM instrument
+    var emailSent = sendOrderConfirmationEmail(order, chargeJSON);
+
+    stripeLogger.info('Successfully proccesed CO with event id: {0}, source id: {1} , updated SFCC order status to "EXPORT_STATUS_READY". Set up CO processingStatus to {2}, email send - {3}', stripeNotificationObject.custom.stripeEventId, stripeNotificationObject.custom.stripeSourceId, 'PROCESSED', emailSent);
 }
 
 /**
@@ -380,15 +506,15 @@ function placeOrder(stripeNotificationObject, order, stripePaymentInstrument, pa
 function processChargeRefunded(stripeNotificationObject, order, stripePaymentInstrument) {
     var chargeRefundedJSON = JSON.parse(stripeNotificationObject.custom.stripeWebhookData);
 
-    Transaction.wrap(function () {
-        // amount_refunded is the charge's running total; this event's refund is the increase
-        const previousAttributes = chargeRefundedJSON.data.previous_attributes;
-        const previouslyRefunded = previousAttributes && typeof previousAttributes.amount_refunded === 'number'
-            ? previousAttributes.amount_refunded : 0;
-        const amountRefunded = chargeRefundedJSON.data.object.amount_refunded - previouslyRefunded;
-        const currencyCode = order.getCurrencyCode();
-        const moneyRefunded = new Money(require('*/cartridge/scripts/stripe/helpers/currencyHelper').fromStripeAmount(amountRefunded, currencyCode), currencyCode);
+    // amount_refunded is the charge's running total; this event's refund is the increase
+    const previousAttributes = chargeRefundedJSON.data.previous_attributes;
+    const previouslyRefunded = previousAttributes && typeof previousAttributes.amount_refunded === 'number'
+        ? previousAttributes.amount_refunded : 0;
+    const amountRefunded = chargeRefundedJSON.data.object.amount_refunded - previouslyRefunded;
+    const currencyCode = order.getCurrencyCode();
+    const moneyRefunded = new Money(require('*/cartridge/scripts/stripe/helpers/currencyHelper').fromStripeAmount(amountRefunded, currencyCode), currencyCode);
 
+    Transaction.wrap(function () {
         const noteTitle = Resource.msg('order.amountrefunded', 'stripe', null);
         const noteMessage = Resource.msgf('order.amountrefundedmsg', 'stripe', null, moneyRefunded.toString(), order.getOrderNo());
 
@@ -421,6 +547,11 @@ function processChargeRefunded(stripeNotificationObject, order, stripePaymentIns
 
         stripeNotificationObject.custom.processingStatus = 'PROCESSED'; // eslint-disable-line
     });
+
+    stripeHooks.notify('app.stripe.order.refunded', 'onRefunded', order, chargeRefundedJSON, {
+        amountRefunded: moneyRefunded,
+        fullyRefunded: chargeRefundedJSON.data.object.refunded === true
+    });
 }
 
 /**
@@ -428,10 +559,15 @@ function processChargeRefunded(stripeNotificationObject, order, stripePaymentIns
  *
  * @param {dw.object.CustomObject} stripeNotificationObject - Notification CO
  * @param {dw.order.Order} order - Order to place
+ * @param {Object} paymentIntent - Payment Intent of the review
  */
-function placeOrderAfterReview(stripeNotificationObject, order) {
+function placeOrderAfterReview(stripeNotificationObject, order, paymentIntent) {
+    var event = JSON.parse(stripeNotificationObject.custom.stripeWebhookData);
+    const wasPlaced = isOrderPlaced(order);
+    // With manual capture the approved payment is only authorized (requires_capture), not paid
+    const paymentReceived = paymentIntent.status === 'succeeded';
     var orderConfirmed = Transaction.wrap(function () {
-        return confirmPaidOrder(stripeNotificationObject, order);
+        return confirmPaidOrder(stripeNotificationObject, order, paymentReceived);
     });
 
     if (!orderConfirmed) {
@@ -439,16 +575,77 @@ function placeOrderAfterReview(stripeNotificationObject, order) {
         return;
     }
 
-    var statusMail = true;
-    if (isSFRA()) {
-        var COHelpers = require('*/cartridge/scripts/checkout/checkoutHelpers');
-        var customerLocaleID = order.getCustomerLocaleID();
-        COHelpers.sendConfirmationEmail(order, customerLocaleID ? customerLocaleID : 'default'); // eslint-disable-line
-    } else {
-        statusMail = sendMail(order, 'mail/orderconfirmation', Resource.msg('order.orderconfirmation-email.001', 'order', null));
+    // Placed (authorized) while the review was open: the confirmation email was sent then
+    if (wasPlaced) {
+        stripeHooks.notify('app.stripe.order.paid', 'onOrderPaid', order, event);
+        stripeLogger.info('Review approved, order {0} marked as paid', order.orderNo);
+        return;
     }
 
-    stripeLogger.info('Successfully proccesed CO with event id: {0}, source id: {1} , updated SFCC order status to "EXPORT_STATUS_READY". Set up CO processingStatus to {2}, email send - {3}', stripeNotificationObject.custom.stripeEventId, stripeNotificationObject.custom.stripeSourceId, 'PROCESSED', statusMail.status === Status.OK ? 'true' : 'false');
+    stripeHooks.notify('app.stripe.order.placed', 'onOrderPlaced', order, event,
+        { paid: order.paymentStatus.value === Order.PAYMENT_STATUS_PAID });
+    var emailSent = sendOrderConfirmationEmail(order, event);
+
+    stripeLogger.info('Successfully proccesed CO with event id: {0}, source id: {1} , updated SFCC order status to "EXPORT_STATUS_READY". Set up CO processingStatus to {2}, email send - {3}', stripeNotificationObject.custom.stripeEventId, stripeNotificationObject.custom.stripeSourceId, 'PROCESSED', emailSent);
+}
+
+/**
+ * Cancels a placed order whose review closed with a refund or dispute.
+ * @param {dw.object.CustomObject} stripeNotificationObject - Notification CO
+ * @param {dw.order.Order} order - Placed order
+ */
+function cancelOrderAfterReview(stripeNotificationObject, order) {
+    const event = JSON.parse(stripeNotificationObject.custom.stripeWebhookData);
+    const closedReason = event.data.object.closed_reason;
+    const notePrefix = 'Review closed (' + closedReason + ') after the order was placed: ';
+    const wasCancelled = order.status.value === Order.ORDER_STATUS_CANCELLED;
+    var cancelled = false;
+
+    Transaction.wrap(function () {
+        order.setPaymentStatus(Order.PAYMENT_STATUS_NOTPAID);
+        stripeNotificationObject.custom.processingStatus = 'FAIL_OR_CANCEL'; // eslint-disable-line
+
+        if (wasCancelled) {
+            return;
+        }
+
+        // The OMS owns an exported order
+        if (order.exportStatus.value === Order.EXPORT_STATUS_EXPORTED) {
+            order.addNote('Stripe Processing Job Note', notePrefix + 'the order was already exported. Cancel it in the OMS.');
+            return;
+        }
+
+        var cancelStatus = OrderMgr.cancelOrder(order);
+        cancelled = !cancelStatus.isError();
+        order.addNote('Stripe Processing Job Note', notePrefix + (cancelled ? 'order cancelled.' : 'the order could not be cancelled (' + cancelStatus.message + '). Manual review required.'));
+    });
+
+    // Also for an exported order, which the merchant must cancel in the OMS
+    if (!wasCancelled) {
+        stripeHooks.notify('app.stripe.order.failed', 'onOrderFailed', order, event, { reason: 'review_closed' });
+    }
+
+    if (!cancelled) {
+        logger.warn('Review closed ({0}) for placed order {1}, order not cancelled: manual review required', closedReason, order.orderNo);
+        return;
+    }
+
+    var emailSent = sendOrderFailedEmail(order, event, 'review_closed');
+    stripeLogger.info('Review closed ({0}): order {1} cancelled, email send - {2}', closedReason, order.orderNo, emailSent);
+}
+
+/**
+ * Checks if a review closed as 'refunded' left part of its charge unrefunded.
+ * @param {Object} review - Stripe review
+ * @returns {boolean} - True for a partial refund
+ */
+function isPartialRefundReview(review) {
+    if (review.closed_reason !== 'refunded' || !review.charge) {
+        return false;
+    }
+
+    const chargeId = typeof review.charge === 'string' ? review.charge : review.charge.id;
+    return require('*/cartridge/scripts/stripe/services/stripeService').charges.retrieve(chargeId).refunded !== true;
 }
 
 /**
@@ -466,7 +663,23 @@ function failOrderAfterReview(stripeNotificationObject, order) {
         return;
     }
 
-    Transaction.wrap(function () {
+    // Placed while the review was open: it can only be cancelled
+    if (order.status.value !== Order.ORDER_STATUS_CREATED) {
+        // A partial refund (e.g. one line item) also closes the review as 'refunded': the payment mostly stands
+        if (isPartialRefundReview(JSON.parse(stripeNotificationObject.custom.stripeWebhookData).data.object)) {
+            Transaction.wrap(function () {
+                order.addNote('Stripe Processing Job Note', 'Review closed (refunded) after the order was placed, with a partial refund: order kept.');
+                stripeNotificationObject.custom.processingStatus = 'PROCESSED'; // eslint-disable-line no-param-reassign
+            });
+            stripeLogger.info('Review closed (refunded) for order {0} with a partial refund: order kept', order.orderNo);
+            return;
+        }
+
+        cancelOrderAfterReview(stripeNotificationObject, order);
+        return;
+    }
+
+    var orderFailed = Transaction.wrap(function () {
         order.addNote('Stripe Processing Job Note(failed details)', stripeNotificationObject.custom.stripeWebhookData);
         var failStatus = OrderMgr.failOrder(order, true);
         if (failStatus.isError()) {
@@ -478,11 +691,17 @@ function failOrderAfterReview(stripeNotificationObject, order) {
 
         order.setPaymentStatus(Order.PAYMENT_STATUS_NOTPAID);
         stripeNotificationObject.custom.processingStatus = 'FAIL_OR_CANCEL';  // eslint-disable-line
+        return !failStatus.isError();
     });
 
-    var statusMail = sendMail(order, 'stripe/mail/orderfailed', Resource.msg('order.orderfailed-email.001', 'stripe', null));
+    var emailSent = false;
+    if (orderFailed) {
+        var event = JSON.parse(stripeNotificationObject.custom.stripeWebhookData);
+        stripeHooks.notify('app.stripe.order.failed', 'onOrderFailed', order, event, { reason: 'review_closed' });
+        emailSent = sendOrderFailedEmail(order, event, 'review_closed');
+    }
 
-    stripeLogger.info('\nSuccessfully proccesed CO with event id: {0}, source id: {1}, updated SFCC order status to "FAILED". Set up CO processingStatus to {2}, email send - {3}', stripeNotificationObject.custom.stripeEventId, stripeNotificationObject.custom.stripeSourceId, 'FAIL_OR_CANCEL', statusMail.status === Status.OK ? 'true' : 'false');
+    stripeLogger.info('\nSuccessfully proccesed CO with event id: {0}, source id: {1}, updated SFCC order status to "FAILED". Set up CO processingStatus to {2}, email send - {3}', stripeNotificationObject.custom.stripeEventId, stripeNotificationObject.custom.stripeSourceId, 'FAIL_OR_CANCEL', emailSent);
 }
 
 /**
@@ -492,31 +711,64 @@ function failOrderAfterReview(stripeNotificationObject, order) {
  */
 function processReviewNotification(stripeNotificationObject) {
     var event = JSON.parse(stripeNotificationObject.custom.stripeWebhookData);
-    if (event.type === 'review.closed') {
-        const stripeService = require('*/cartridge/scripts/stripe/services/stripeService');
-        var paymentIntent = stripeService.paymentIntents.retrieve(event.data.object.payment_intent);
+    if (!event.data.object.payment_intent) {
+        ignoreNotification(stripeNotificationObject, 'review has no Payment Intent');
+        return;
+    }
 
-        if (!(Site.getCurrent().getID() === paymentIntent.metadata.site_id)) {
+    const stripeService = require('*/cartridge/scripts/stripe/services/stripeService');
+    var paymentIntent;
+    try {
+        paymentIntent = stripeService.paymentIntents.retrieve(event.data.object.payment_intent);
+    } catch (e) {
+        // Another site's Stripe account: leave the notification in PROCESS for that site. The webhook was confirmed
+        // with the receiving site's account, so a site on that account handles it at its next run
+        if (e.callResult && e.callResult.error === 404) {
+            stripeLogger.info('Review CO with event id {0}: Payment Intent not in this site\'s Stripe account', stripeNotificationObject.custom.stripeEventId);
             return;
         }
-        const order = OrderMgr.getOrder(paymentIntent.metadata.order_id);
+        throw e;
+    }
+    const paymentSiteId = paymentIntent.metadata && paymentIntent.metadata.site_id;
 
-        if (order === null || isForeignCheckoutSessionEvent(stripeNotificationObject, order, paymentIntent, paymentIntent.id)) {
-            return;
-        }
+    // Review events carry no site ID: only the site that created the Payment Intent handles them
+    if (!paymentSiteId) {
+        ignoreNotification(stripeNotificationObject, 'Payment Intent ' + paymentIntent.id + ' was not created by a site');
+        return;
+    }
+    if (paymentSiteId !== Site.getCurrent().getID()) {
+        return;
+    }
 
-        switch (event.data.object.closed_reason) {
-            case 'approved':
-                placeOrderAfterReview(stripeNotificationObject, order);
-                break;
-            case 'refunded':
-            case 'refunded_as_fraud':
-            case 'disputed':
-                failOrderAfterReview(stripeNotificationObject, order);
-                break;
-            default:
-                break;
-        }
+    // review.opened: the order waits for review.closed
+    if (event.type !== 'review.closed') {
+        ignoreNotification(stripeNotificationObject, 'only review.closed is processed');
+        return;
+    }
+
+    const order = OrderMgr.getOrder(paymentIntent.metadata.order_id);
+
+    if (order === null) {
+        ignoreNotification(stripeNotificationObject, 'order ' + paymentIntent.metadata.order_id + ' not found');
+        return;
+    }
+
+    if (isForeignCheckoutSessionEvent(stripeNotificationObject, order, paymentIntent, paymentIntent.id)) {
+        return;
+    }
+
+    switch (event.data.object.closed_reason) {
+        case 'approved':
+            placeOrderAfterReview(stripeNotificationObject, order, paymentIntent);
+            break;
+        case 'refunded':
+        case 'refunded_as_fraud':
+        case 'disputed':
+            failOrderAfterReview(stripeNotificationObject, order);
+            break;
+        default:
+            ignoreNotification(stripeNotificationObject, 'review closed as ' + event.data.object.closed_reason);
+            break;
     }
 }
 
@@ -594,9 +846,11 @@ function processCheckoutSessionCompleted(stripeNotificationObject, order, stripe
  * @param {dw.object.CustomObject} stripeNotificationObject - Notification CO
  */
 function processCheckoutSessionExpired(stripeNotificationObject) {
-    const checkoutSession = JSON.parse(stripeNotificationObject.custom.stripeWebhookData).data.object;
+    const event = JSON.parse(stripeNotificationObject.custom.stripeWebhookData);
+    const checkoutSession = event.data.object;
     const orderNo = stripeNotificationObject.custom.orderId;
     const order = orderNo ? OrderMgr.getOrder(orderNo) : null;
+    var orderFailed = false;
 
     Transaction.wrap(function () {
         stripeNotificationObject.custom.processingStatus = 'PROCESSED'; // eslint-disable-line
@@ -614,7 +868,12 @@ function processCheckoutSessionExpired(stripeNotificationObject) {
         if (failStatus.isError()) {
             logger.error('Could not fail order {0} for expired Checkout Session {1}: {2}', order.orderNo, checkoutSession.id, failStatus.message);
         }
+        orderFailed = !failStatus.isError();
     });
+
+    if (orderFailed) {
+        stripeHooks.notify('app.stripe.order.failed', 'onOrderFailed', order, event, { reason: 'session_expired' });
+    }
 }
 
 /**
@@ -703,6 +962,7 @@ function processNotificationObject(stripeNotificationObject) {
 
     if (!coStripeSourceId && !coStripePaymentIntentId) {
         stripeLogger.info('\nBoth Payment Intent Id and Source id are empty, event id: {0}', stripeEventId);
+        ignoreNotification(stripeNotificationObject, 'no Payment Intent or source ID');
         return;
     }
 
@@ -729,6 +989,7 @@ function processNotificationObject(stripeNotificationObject) {
             coStripePaymentIntentId,
             Site.getCurrent().ID
         );
+        ignoreNotification(stripeNotificationObject, 'order not found', true);
         return;
     }
 
@@ -745,6 +1006,7 @@ function processNotificationObject(stripeNotificationObject) {
             coStripePaymentIntentId,
             Site.getCurrent().ID
         );
+        ignoreNotification(stripeNotificationObject, 'order has no Stripe payment instrument', true);
         return;
     }
 
@@ -759,6 +1021,7 @@ function processNotificationObject(stripeNotificationObject) {
                 coStripeSourceId,
                 piStripeSourceId
             );
+            ignoreNotification(stripeNotificationObject, 'source does not match the order', true);
             return;
         }
     }
@@ -801,6 +1064,8 @@ function processNotificationObject(stripeNotificationObject) {
             processChargeRefunded(stripeNotificationObject, order, stripePaymentInstrument);
             break;
         default:
+            // e.g. charge.pending: the order waits for the success or failure event
+            ignoreNotification(stripeNotificationObject, 'event type not processed by the job');
             break;
     }
 }
@@ -829,16 +1094,34 @@ function appliesToCurrentSite(stripeNotificationObject) {
 exports.execute = function () {
     const queryString = "custom.processingStatus='PROCESS'";
     var stripeObjectsIter;
+    var failedCount = 0;
 
     try {
-        stripeObjectsIter = CustomObjectMgr.queryCustomObjects(NOTIFICATIONS_CUSTOM_OBJECT_TYPE, queryString, null);
+        // Oldest first, so events are mostly handled in the order they were received
+        stripeObjectsIter = CustomObjectMgr.queryCustomObjects(NOTIFICATIONS_CUSTOM_OBJECT_TYPE, queryString, 'creationDate asc');
 
         while (stripeObjectsIter.hasNext()) {
             let stripeNotificationObject = stripeObjectsIter.next();
 
             if (appliesToCurrentSite(stripeNotificationObject)) {
-                processNotificationObject(stripeNotificationObject);
+                // A failing notification stays in PROCESS (retried next run) and does not stop the others.
+                // beforeProcess may run again for it, or for one left to other sites: AGENTS.md hook contract 3
+                try {
+                    if (!isHandledByHook(stripeNotificationObject)) {
+                        processNotificationObject(stripeNotificationObject);
+                    }
+                } catch (e) {
+                    failedCount++;
+                    logger.error('Notification {0} ({1}) failed, left in PROCESS: {2}\n{3}',
+                        stripeNotificationObject.custom.stripeEventId, stripeNotificationObject.custom.stripeType, e.message, e.stack);
+                }
             }
+        }
+
+        if (failedCount) {
+            logger.warn('{0} notification(s) failed and will be retried by the next run', failedCount);
+            // Shown as the step's exit status in Business Manager
+            return new Status(Status.OK, 'FINISHED_WITH_WARNINGS', failedCount + ' notification(s) failed');
         }
 
         return new Status(Status.OK);

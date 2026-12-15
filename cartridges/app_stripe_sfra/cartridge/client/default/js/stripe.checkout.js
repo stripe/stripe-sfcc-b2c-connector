@@ -6,6 +6,7 @@
 
 var helpers = require('./helpers');
 var stripeConfig = require('./stripe/config');
+var extensions = require('./stripe/extensions');
 var baseConfig = stripeConfig.get('base');
 var checkoutConfig = stripeConfig.get('checkout');
 var stripeOptions = {};
@@ -39,21 +40,25 @@ var forceSubmit = false;
 // Stripe method saved on the basket when the page loaded, then the one submitted on the billing step
 var selectedPaymentMethod = checkoutConfig.selectedPaymentMethod || '';
 
-document.querySelector('button.submit-payment').addEventListener('click', function () {
-    var methodId = $('#dwfrm_billing .' + $('.tab-pane.active').attr('id') + ' .payment-form-fields input.form-control').val();
+// Missing on custom checkout pages: an error here would stop this script, including the Place Order handler
+var submitPaymentButton = document.querySelector('button.submit-payment');
+if (submitPaymentButton) {
+    submitPaymentButton.addEventListener('click', function () {
+        var methodId = $('#dwfrm_billing .' + $('.tab-pane.active').attr('id') + ' .payment-form-fields input.form-control').val();
 
-    if (methodId !== 'STRIPE_PAYMENT_ELEMENT' && methodId !== 'STRIPE_BANK_TRANSFER') {
-        // Any other payment method is submitted by the SFRA billing handler
-        selectedPaymentMethod = '';
-        return;
-    }
+        if (methodId !== 'STRIPE_PAYMENT_ELEMENT' && methodId !== 'STRIPE_BANK_TRANSFER') {
+            // Any other payment method is submitted by the SFRA billing handler
+            selectedPaymentMethod = '';
+            return;
+        }
 
-    selectedPaymentMethod = methodId;
-    $('.payment-details')
-        .text($('*[data-method-id="' + methodId + '"] > a').text())
-        .removeClass('payment-details')
-        .addClass('payment-details-stripe');
-});
+        selectedPaymentMethod = methodId;
+        $('.payment-details')
+            .text($('*[data-method-id="' + methodId + '"] > a').text())
+            .removeClass('payment-details')
+            .addClass('payment-details-stripe');
+    });
+}
 
 function initStripeElement(customerEmail, scope) {
     var names = STRIPE_CONSTANTS[scope];
@@ -68,12 +73,17 @@ function initStripeElement(customerEmail, scope) {
     }
 
     if (window[names.elementsName]) {
-        window[names.instanceName] = window[names.elementsName].create('payment', {
+        var paymentElementOptions = {
             defaultValues: { billingDetails: helpers.getFormatedBillingAddress(customerEmail) },
             fields: {
                 billingDetails: checkoutConfig.billingDetailsCollection
             }
-        });
+        };
+        if (checkoutConfig.paymentElementLayout) {
+            paymentElementOptions.layout = checkoutConfig.paymentElementLayout;
+        }
+        window[names.instanceName] = window[names.elementsName].create('payment',
+            extensions.applyFilters('paymentElementOptions', paymentElementOptions, { scope: scope }));
         window[names.instanceName].mount(names.ismlElementID);
     }
 }
@@ -82,8 +92,9 @@ function initStripeElement(customerEmail, scope) {
  * Mounts the Checkout Session Payment Element and currency selector.
  * @param {string} checkoutSessionClientSecret - Checkout Session client secret
  * @param {string} scope - STRIPE_CONSTANTS key
+ * @param {Object} [elementsOptions] - Appearance and fonts
  */
-function initStripeCheckoutSession(checkoutSessionClientSecret, scope) {
+function initStripeCheckoutSession(checkoutSessionClientSecret, scope, elementsOptions) {
     // Replace the Elements of a previous session (e.g. after a shipping change)
     ['stripeCheckoutPaymentElement', 'stripeCheckoutCurrencySelector'].forEach(function (name) {
         if (window[name]) {
@@ -100,6 +111,7 @@ function initStripeCheckoutSession(checkoutSessionClientSecret, scope) {
 
     var checkoutSession = stripe.initCheckoutElementsSdk({
         clientSecret: checkoutSessionClientSecret,
+        elementsOptions: extensions.applyFilters('elementsOptions', elementsOptions || {}, { scope: scope, checkoutSession: true }),
         adaptivePricing: { allowed: true }
     });
     window.stripeCheckoutSession = checkoutSession;
@@ -112,9 +124,14 @@ function initStripeCheckoutSession(checkoutSessionClientSecret, scope) {
         if (result.type === 'success') {
             window.stripeCheckoutSessionActions = result.actions;
             // Name and address come from the SFCC billing form and are passed to confirm()
-            window.stripeCheckoutPaymentElement = checkoutSession.createPaymentElement({
+            var sessionPaymentElementOptions = {
                 fields: { billingDetails: { name: 'never', address: 'never' } }
-            });
+            };
+            if (checkoutConfig.paymentElementLayout) {
+                sessionPaymentElementOptions.layout = checkoutConfig.paymentElementLayout;
+            }
+            sessionPaymentElementOptions = extensions.applyFilters('paymentElementOptions', sessionPaymentElementOptions, { scope: scope, checkoutSession: true });
+            window.stripeCheckoutPaymentElement = checkoutSession.createPaymentElement(sessionPaymentElementOptions);
             window.stripeCheckoutPaymentElement.on('change', function (event) {
                 window.stripeCheckoutPaymentElementComplete = event.complete;
             });
@@ -135,10 +152,15 @@ function initNewStripeIntent(scope) {
         method: 'GET',
         dataType: 'json'
     }).done(function (response) {
+        if (response.error) {
+            return; // no basket: Place Order shows the incomplete-payment message
+        }
+
         if (scope === 'paymentElement' && response.useCheckoutSessions) {
-            initStripeCheckoutSession(response.checkoutSessionClientSecret, scope);
+            initStripeCheckoutSession(response.checkoutSessionClientSecret, scope, response.checkoutElementsOptions);
         } else {
-            window[STRIPE_CONSTANTS[scope].elementsName] = stripe.elements(response.paymentElementOptions);
+            var elementsOptions = extensions.applyFilters('elementsOptions', response.paymentElementOptions, { scope: scope });
+            window[STRIPE_CONSTANTS[scope].elementsName] = stripe.elements(elementsOptions);
             initStripeElement(response.customerEmail, scope);
         }
     });
@@ -169,18 +191,24 @@ function initAvailableElements() {
 helpers.ready(() => {
     helpers.showStoredCheckoutError();
 
-    document.querySelector('.payment-summary .edit-button').addEventListener('click', () => {
-        if (!window.stripePaymentElements && !window.stripeCheckoutSession) {
-            reinitStripeElement('paymentElement');
-        }
-        if (!window.stripeBankTransferElements) {
-            reinitStripeElement('bankTransferElement');
-        }
-        $('.payment-details').removeClass('payment-details').addClass('payment-details-stripe');
-        helpers.showSelectedPaymentTab();
-    });
+    var editPaymentButton = document.querySelector('.payment-summary .edit-button');
+    if (editPaymentButton) {
+        editPaymentButton.addEventListener('click', () => {
+            if (!window.stripePaymentElements && !window.stripeCheckoutSession) {
+                reinitStripeElement('paymentElement');
+            }
+            if (!window.stripeBankTransferElements) {
+                reinitStripeElement('bankTransferElement');
+            }
+            $('.payment-details').removeClass('payment-details').addClass('payment-details-stripe');
+            helpers.showSelectedPaymentTab();
+        });
+    }
 
-    document.querySelector('.shipping-summary .edit-button').addEventListener('click', helpers.showSelectedPaymentTab);
+    var editShippingButton = document.querySelector('.shipping-summary .edit-button');
+    if (editShippingButton) {
+        editShippingButton.addEventListener('click', helpers.showSelectedPaymentTab);
+    }
 });
 
 /**
@@ -204,12 +232,71 @@ function returnToPaymentStage() {
     }
 }
 
+/**
+ * Returns to the payment stage and shows an error.
+ * @param {string} [message] - Error message, generic payment error if empty
+ */
+function showSubmitError(message) {
+    returnToPaymentStage();
+    helpers.showCheckoutError(message || $('#payment-element').data('errormsg'));
+}
+
+/**
+ * Unlocks Place Order after a failed submit request and shows the generic payment error.
+ */
+function handleSubmitRequestError() {
+    resetSubmitState();
+    helpers.showCheckoutError($('#payment-element').data('errormsg'));
+}
+
+/**
+ * Handles an error response from Place Order as base SFRA does.
+ * @param {Object} data - Submit response with error: true
+ */
+function handleSubmitOrderErrorResponse(data) {
+    // The order is failed or left for the webhook job: its token must not stay stored
+    helpers.clearStoredOrderDetails();
+
+    // The order is left for the webhook job: billing or the cart would show an empty basket
+    if (data.paymentOutcomeUnknown) {
+        helpers.showCheckoutError(data.errorMessage);
+        return;
+    }
+
+    // Unavailable product (cart) or fraud failure (error page)
+    if (data.cartError && data.redirectUrl) {
+        window.location.href = data.redirectUrl;
+        return;
+    }
+
+    helpers.redirectToBillingPageWithError(data.errorMessage || $('#payment-element').data('errormsg'),
+        data.errorStage && data.errorStage.stage);
+}
+
+/**
+ * Triggers stripe:submitOrderResponse; a handler that throws does not stop the payment.
+ * @param {Object} data - Submit response
+ */
+function triggerSubmitOrderResponse(data) {
+    try {
+        $('body').trigger('stripe:submitOrderResponse', data);
+    } catch (e) {
+        console.error('stripe:submitOrderResponse handler failed', e); // eslint-disable-line no-console
+    }
+}
+
 function elementSubmitControllerCallback(data) {
-    helpers.storeOrderDetails(data);
+    triggerSubmitOrderResponse(data);
 
     if (data.error) {
-        helpers.redirectToBillingPageWithError(data.errorMessage);
-    } else if (data.status === 'requires_action') {
+        handleSubmitOrderErrorResponse(data);
+        return;
+    }
+
+    // Only for an order that will be confirmed
+    helpers.storeOrderDetails(data);
+
+    if (data.status === 'requires_action') {
         stripe.handleNextAction({
             clientSecret: data.clientSecret
         }).then(function (handleNextActionResult) {
@@ -220,10 +307,10 @@ function elementSubmitControllerCallback(data) {
                     url: checkoutConfig.urls.failOrder,
                     method: 'POST',
                     dataType: 'json',
-                    data: {
+                    data: helpers.addSubmittedOrder({
                         csrf_token: $('[name="csrf_token"]').val(),
                         errorMessage: handleNextActionResult.error.message
-                    },
+                    }),
                     success: function (result) {
                         if (result.success === false) {
                             window.location.replace(result.redirectUrl);
@@ -269,21 +356,21 @@ function handleStripeBankTransferSubmitOrder() {
             }
         }).then(function (paymentMethodCreationResult) {
             if (paymentMethodCreationResult.error) {
-                helpers.redirectToBillingPage();
+                showSubmitError(paymentMethodCreationResult.error.message);
                 return;
             }
 
             $.ajax({
                 url: checkoutConfig.urls.submitOrder,
                 method: 'POST',
-                data: {
+                data: extensions.applyFilters('submitOrderData', {
                     csrf_token: $('[name="csrf_token"]').val(),
                     bankTransferPaymentMethod: JSON.stringify(paymentMethodCreationResult.paymentMethod)
-                },
+                }, { scope: 'bankTransferElement' }),
                 success: function (data) {
                     elementSubmitControllerCallback(data);
                 },
-                error: resetSubmitState
+                error: handleSubmitRequestError
             });
         });
     });
@@ -326,21 +413,21 @@ function handleStripePaymentElementSubmitOrder() {
                     }
                 });
 
-                helpers.redirectToBillingPage();
+                showSubmitError(createConfirmationTokenResult.error.message);
                 return;
             }
 
             $.ajax({
                 url: checkoutConfig.urls.submitOrder,
                 method: 'POST',
-                data: {
+                data: extensions.applyFilters('submitOrderData', {
                     csrf_token: $('[name="csrf_token"]').val(),
                     confirmationToken: JSON.stringify(createConfirmationTokenResult.confirmationToken)
-                },
+                }, { scope: 'paymentElement' }),
                 success: function (data) {
                     elementSubmitControllerCallback(data);
                 },
-                error: resetSubmitState
+                error: handleSubmitRequestError
             });
         });
     });
@@ -366,8 +453,80 @@ function initNewStripeIntents() {
     });
 }
 
+/**
+ * Applies the new basket total to the Checkout Session, keeping the Payment Element and the shopper's input.
+ * @param {string} scope - STRIPE_CONSTANTS key
+ */
+function updateCheckoutSession(scope) {
+    var checkoutSession = window.stripeCheckoutSession;
+    var actions = window.stripeCheckoutSessionActions;
+    var replaceSession = function () {
+        // Not updated here: the Element is re-created; the server reuses the session if it can, else creates one
+        if (checkoutSession === window.stripeCheckoutSession) {
+            initNewStripeIntent(scope);
+        }
+    };
+
+    // Not loaded yet, or a Stripe.js version without server updates
+    if (!actions || typeof actions.runServerUpdate !== 'function') {
+        replaceSession();
+        return;
+    }
+
+    actions.runServerUpdate(function () {
+        // Only the session ID is sent: the server builds the line items from the basket
+        return Promise.resolve($.ajax({
+            url: checkoutConfig.urls.updateCheckoutSession,
+            method: 'POST',
+            dataType: 'json',
+            data: {
+                csrf_token: $('[name="csrf_token"]').val(),
+                checkoutSessionId: actions.getSession().id
+            }
+        })).then(function (response) {
+            if (!response.success) {
+                throw new Error('Checkout Session not updated');
+            }
+        });
+    }).then(function (result) {
+        if (result && result.type === 'error') {
+            replaceSession();
+        }
+    }, replaceSession);
+}
+
+/**
+ * Applies a new basket total to the Elements, or re-creates them when they can't be updated.
+ * @param {Object} json - GetStripeOrderItems response
+ */
+function updateElementsAmount(json) {
+    var amount = parseInt(json.amount, 10);
+    // Keeps the shopper's input and Customer Session; a Checkout Session is updated on the server
+    var canUpdate = amount > 0 && json.currency === checkoutConfig.order.currency;
+
+    Object.keys(STRIPE_CONSTANTS).forEach(function (scope) {
+        if (!$(STRIPE_CONSTANTS[scope].ismlElementID).length) {
+            return;
+        }
+
+        var elements = window[STRIPE_CONSTANTS[scope].elementsName];
+        if (canUpdate && elements) {
+            elements.update({ amount: amount });
+        } else if (canUpdate && scope === 'paymentElement' && window.stripeCheckoutSession) {
+            updateCheckoutSession(scope);
+        } else {
+            initNewStripeIntent(scope);
+        }
+    });
+}
+
 /* Stripe Payment Element */
 helpers.ready(() => {
+    // HandleAPM sends a failed redirect payment back here: its order will not be confirmed
+    if (/[?&]apm_return_error=/.test(window.location.search)) {
+        helpers.clearStoredOrderDetails();
+    }
+
     if (!$('.payment-summary').is(':visible')) {
         initNewStripeIntents();
     }
@@ -380,19 +539,32 @@ $('body').on('checkout:updateCheckoutView', function () {
         method: 'GET',
         dataType: 'json'
     }).done(function (json) {
-        // check if order amount has been changed
-        // eslint-disable-next-line
-        if (checkoutConfig.order && checkoutConfig.order.amount != json.amount) {
-            initNewStripeIntents();
+        // eslint-disable-next-line eqeqeq
+        if (checkoutConfig.order && (checkoutConfig.order.amount != json.amount
+            || (json.currency && checkoutConfig.order.currency !== json.currency))) {
+            updateElementsAmount(json);
             checkoutConfig.order.amount = json.amount;
+            checkoutConfig.order.currency = json.currency || checkoutConfig.order.currency;
         }
     });
 });
 
 helpers.ready(() => {
-    document.querySelector('.submit-shipping').addEventListener('click', () => {
-        initAvailableElements();
-    });
+    var submitShippingButton = document.querySelector('.submit-shipping');
+    if (submitShippingButton) {
+        submitShippingButton.addEventListener('click', () => {
+            Object.keys(STRIPE_CONSTANTS).forEach(function (scope) {
+                var element = window[STRIPE_CONSTANTS[scope].instanceName];
+                // A mounted Element keeps the shopper's input: checkout:updateCheckoutView applies the new amount
+                if (element) {
+                    // Email and name from the earlier steps (Link prefill, 'auto' fields)
+                    element.update({ defaultValues: { billingDetails: helpers.getFormatedBillingAddress(null) } });
+                } else {
+                    reinitStripeElement(scope);
+                }
+            });
+        });
+    }
 
     ['_email', '_firstName', '_lastName', '_phone', '_postalCode', '_country'].forEach(function (suffix) {
         var field = document.querySelector('#dwfrm_billing [name$="' + suffix + '"]');
@@ -421,17 +593,19 @@ function handleStripeCheckoutSessionSubmitOrder() {
     $.ajax({
         url: checkoutConfig.urls.submitOrder,
         method: 'POST',
-        data: {
+        data: extensions.applyFilters('submitOrderData', {
             csrf_token: $('[name="csrf_token"]').val(),
             checkoutSessionId: checkoutSessionActions.getSession().id
-        },
+        }, { scope: 'checkoutSession' }),
         success: function (data) {
-            helpers.storeOrderDetails(data);
+            triggerSubmitOrderResponse(data);
 
             if (data.error) {
-                helpers.redirectToBillingPageWithError(data.errorMessage);
+                handleSubmitOrderErrorResponse(data);
                 return;
             }
+
+            helpers.storeOrderDetails(data);
 
             var confirmOptions = {};
             if (!checkoutSessionActions.getSession().email) {
@@ -453,7 +627,7 @@ function handleStripeCheckoutSessionSubmitOrder() {
                 }
             }, helpers.failCheckoutSessionOrder);
         },
-        error: resetSubmitState
+        error: handleSubmitRequestError
     });
 }
 

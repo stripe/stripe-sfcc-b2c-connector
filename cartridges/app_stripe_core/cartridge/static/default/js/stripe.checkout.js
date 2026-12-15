@@ -1,7 +1,13 @@
-var stripeOptions = [];
+var stripeOptions = {};
 var betas = document.getElementById('stripePaymentMethodsInBeta').value;
 if (betas) {
     stripeOptions.betas = betas.split(',');
+}
+
+// Site locale, inherited by every Element
+var stripeLocaleInput = document.getElementById('stripeLocale');
+if (stripeLocaleInput && stripeLocaleInput.value) {
+    stripeOptions.locale = stripeLocaleInput.value;
 }
 
 var stripe = Stripe(document.getElementById('stripePublicKey').value, stripeOptions);
@@ -209,7 +215,7 @@ function initStripePaymentElement() {
         window.paymentElementInstance.destroy();
     }
     
-    window.paymentElementInstance = window.stripePaymentElements.create('payment', {
+    var paymentElementOptions = {
         defaultValues: {
             billingDetails: {
                 email: ownerEmail,
@@ -221,7 +227,12 @@ function initStripePaymentElement() {
                 }
             }
         }
-    });
+    };
+    var layoutInput = document.getElementById('stripePaymentElementLayout');
+    if (layoutInput && layoutInput.value) {
+        paymentElementOptions.layout = layoutInput.value;
+    }
+    window.paymentElementInstance = window.stripePaymentElements.create('payment', paymentElementOptions);
     window.paymentElementInstance.mount('#payment-element');
 }
 
@@ -236,21 +247,23 @@ function initNewStripePaymentIntent() {
         return;
     }
 
-    const appearance = {
-        theme: 'stripe'
-    };
-
-    const stripePaymentElementStyleObject = JSON.parse(document.getElementById('stripePaymentElementStyle').value);
-    appearance.variables = stripePaymentElementStyleObject.variables;
+    // Full appearance (theme, variables, rules) and fonts from stripePaymentElementStyle
+    var appearanceInput = document.getElementById('stripePaymentElementAppearance');
+    var appearanceOptions = appearanceInput ? JSON.parse(appearanceInput.value) : {};
 
     const options = {
         mode: 'payment',
         amount: parseInt(stripeOrderAmountInput.value, 10),
         currency: stripeOrderCurrencyInput.value,
-        appearance: appearance,
-        capture_method: document.getElementById('stripeCaptureMethod').value
+        appearance: appearanceOptions.appearance || { theme: 'stripe' },
+        captureMethod: document.getElementById('stripeCaptureMethod').value
     };
 
+    if (appearanceOptions.fonts) {
+        options.fonts = appearanceOptions.fonts;
+    }
+
+    // Kept as in earlier releases: setupFutureUsage would save every payment method and hide those that cannot be saved
     if (document.getElementById('isStripePaymentElementsSavePaymentsEnabled').value === 'true') {
         options.setup_future_usage = 'off_session';
     }

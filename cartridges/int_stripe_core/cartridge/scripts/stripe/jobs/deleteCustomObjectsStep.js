@@ -27,6 +27,9 @@ function getSearchQueryString(jobParams) {
     if (jobParams.FAIL_OR_CANCEL) {
         clauses.push("custom.processingStatus='FAIL_OR_CANCEL'");
     }
+    if (jobParams.IGNORED) {
+        clauses.push("custom.processingStatus='IGNORED'");
+    }
 
     return clauses.length
         ? '(' + clauses.join(' OR ') + ') AND creationDate < {0}'

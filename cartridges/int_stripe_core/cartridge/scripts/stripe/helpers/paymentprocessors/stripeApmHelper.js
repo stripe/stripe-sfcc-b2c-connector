@@ -15,7 +15,13 @@ var Transaction = require('dw/system/Transaction');
 function Handle(args) {
     const checkoutHelper = require('*/cartridge/scripts/stripe/helpers/checkoutHelper');
     const paramsMap = request.httpParameterMap;
-    const selectedPaymentMethodID = paramsMap.dwfrm_billing_paymentMethods_selectedPaymentMethodID.stringValue || paramsMap.dwfrm_billing_paymentMethod.stringValue;// app.getForm('billing').object.paymentMethods.selectedPaymentMethodID.value;
+    // SFRA passes the ID; SiteGenesis reads it from the billing form
+    const selectedPaymentMethodID = args.PaymentMethodID
+        || paramsMap.dwfrm_billing_paymentMethods_selectedPaymentMethodID.stringValue
+        || paramsMap.dwfrm_billing_paymentMethod.stringValue;
+    if (!selectedPaymentMethodID) {
+        return { success: false, error: true, errorMessage: 'No payment method selected' };
+    }
     const params = {
         sourceId: paramsMap.stripe_source_id.stringValue
     };

@@ -60,7 +60,7 @@
             </attribute-definition>
             <attribute-definition attribute-id="processingStatus">
                 <display-name xml:lang="x-default">To manage the status of Custom Object Processing</display-name>
-                <description xml:lang="x-default">Enum of String (PENDING_CHARGE, PROCESS , PROCESSED, , FAIL_OR_CANCEL, UNKNOWN)</description>
+                <description xml:lang="x-default">Enum of String (PENDING_CHARGE, PROCESS, PROCESSED, FAIL_OR_CANCEL, UNKNOWN, IGNORED)</description>
                 <type>enum-of-string</type>
                 <localizable-flag>false</localizable-flag>
                 <mandatory-flag>false</mandatory-flag>
@@ -85,6 +85,10 @@
                     <value-definition>
                         <display xml:lang="x-default">UNKNOWN</display>
                         <value>UNKNOWN</value>
+                    </value-definition>
+                    <value-definition>
+                        <display xml:lang="x-default">IGNORED</display>
+                        <value>IGNORED</value>
                     </value-definition>
                 </value-definitions>
             </attribute-definition>

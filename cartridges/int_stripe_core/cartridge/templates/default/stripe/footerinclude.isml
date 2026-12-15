@@ -11,6 +11,7 @@
 	<isif condition="${stripePublicKey}">
 		<input type="hidden" id="stripePublicKey" value="${stripePublicKey}" />
 		<input type="hidden" id="stripeApiVersion" value="${stripeApiVersion}" />
+		<input type="hidden" id="stripeLocale" value="${stripeCheckoutHelper.getSiteLocale()}" />
 		<isif condition="${pageContext.ns === 'checkout'}">
 			<input type="hidden" id="stripeAccountCountry" value="${stripeCheckoutHelper.getPRCountry()}" />
 			<input type="hidden" id="billingPageUrl" value="${isSFRA ? URLUtils.url('Checkout-Begin', 'stage', 'payment') : URLUtils.url('COShipping-Start')}" />
@@ -18,7 +19,8 @@
             <input type="hidden" id="isStripePaymentElementsSavePaymentsEnabled" value="${customer.authenticated && customer.profile && customer.profile.email && stripeHelper.isStripePaymentElementsSavePaymentsEnabled()}" />
             <input type="hidden" id="stripeCaptureMethod" value="${dw.system.Site.getCurrent().getCustomPreferenceValue('stripeChargeCapture') ? 'automatic' : 'manual'}" />
 			<input type="hidden" id="stripePaymentMethodsInBeta" value="${stripeHelper.getPaymentMethodsInBeta()}" />
-			<input type="hidden" id="stripePaymentElementStyle" value="${JSON.stringify(stripeHelper.getStripePaymentElementStyle())}" />
+			<input type="hidden" id="stripePaymentElementAppearance" value="${JSON.stringify(stripeHelper.getStripePaymentElementAppearanceOptions())}" />
+			<input type="hidden" id="stripePaymentElementLayout" value="${stripeHelper.getStripePaymentElementLayout() || ''}" />
             <input type="hidden" id="logStripeErrorMessageURL" value="${URLUtils.https('StripePayments-LogStripeErrorMessage')}" />
             <input type="hidden" id="stripeFailOrderURL" value="${URLUtils.https('StripePayments-FailOrder')}" />
             <input type="hidden" id="stripeCardOrderPlacedURL" value="${URLUtils.https('Stripe-CardOrderPlaced')}" />

@@ -15,8 +15,6 @@
 <input type="hidden" id="stripe_shipping_first_name" value="${stripeOrder.shipping_first_name}">
 <input type="hidden" id="stripe_shipping_last_name" value="${stripeOrder.shipping_last_name}">
 
-<input type="hidden" id="stripe_site_locale" value="${require('*/cartridge/scripts/stripe/helpers/checkoutHelper').getSiteLocale()}">
-
 <isset name="stripeHelper" value="${require('*/cartridge/scripts/stripe/helpers/stripeHelper')}" scope="page" />
 
 <isset name="isStripePaymentElementEnabled" value="${stripeHelper.isStripePaymentElementEnabled()}" scope="page" />

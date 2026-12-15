@@ -19,5 +19,6 @@
         <isinclude template="checkout/billing/paymentOptions/stripeBankTransferElementContent" />
     </isif>
 </isloop>
+<isinclude template="checkout/billing/paymentOptions/thirdPartyContent" />
 
     

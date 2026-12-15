@@ -21,3 +21,4 @@
 </li>
 
 </isloop>
+<isinclude template="checkout/billing/paymentOptions/thirdPartyTabs" />

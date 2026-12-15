@@ -48,7 +48,8 @@ function Payment(currentBasket, currentCustomer, countryCode) {
         for (var i = 0; i < this.applicablePaymentMethods.length; i++) {
             var paymentMethod = this.applicablePaymentMethods[i];
             var currentPaymentMethod = dw.order.PaymentMgr.getPaymentMethod(paymentMethod.ID);
-            if (currentPaymentMethod.paymentProcessor.ID !== 'STRIPE_APM') {
+            var currentPaymentProcessor = currentPaymentMethod && currentPaymentMethod.paymentProcessor;
+            if (!currentPaymentProcessor || currentPaymentProcessor.ID !== 'STRIPE_APM') {
                 applicablePaymentMethodsWithoutStripe.push({
                     ID: paymentMethod.ID,
                     name: paymentMethod.name

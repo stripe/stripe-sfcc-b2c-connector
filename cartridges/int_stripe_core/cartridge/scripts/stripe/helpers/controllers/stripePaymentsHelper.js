@@ -86,6 +86,28 @@ function saveReturnedPaymentMethod(paymentIntent, paymentMethod) {
     }
 }
 
+exports.saveReturnedPaymentMethod = saveReturnedPaymentMethod;
+
+/**
+ * Retrieves the Payment Method of a Payment Intent, or null if Stripe cannot return it.
+ * @param {Object} paymentIntent - Payment Intent
+ * @returns {Object|null} - Payment Method
+ */
+function retrievePaymentMethod(paymentIntent) {
+    if (!paymentIntent.payment_method) {
+        return null;
+    }
+    try {
+        return require('*/cartridge/scripts/stripe/services/stripeService').paymentMethods.retrieve(paymentIntent.payment_method);
+    } catch (e) {
+        // Only the Link cookie and saved method details need it: a paid order must not fail over it
+        logStripeErrorMessage('retrievePaymentMethod: ' + e.message);
+        return null;
+    }
+}
+
+exports.retrievePaymentMethod = retrievePaymentMethod;
+
 /**
  * An entry point to handle returns from alternative payment methods.
  * @param {Object} sfra - .
@@ -150,7 +172,7 @@ function handleAPM(sfra) {
             }
 
             if ((paymentIntent.status === 'succeeded' || paymentIntent.status === 'processing' || paymentIntent.status === 'requires_capture') && paymentIntent.payment_method) {
-                const paymentMethod = stripeService.paymentMethods.retrieve(paymentIntent.payment_method);
+                const paymentMethod = retrievePaymentMethod(paymentIntent);
 
                 // Set a cookie to authenticate customers for Link
                 if (paymentMethod && paymentMethod.link && paymentMethod.link.persistent_token) {

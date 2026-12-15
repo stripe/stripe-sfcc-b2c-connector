@@ -35,18 +35,34 @@ exports.isAnyStripePaymentMethodEnabled = function () {
 };
 
 /**
- * Checks whether a given payment isntrument is handled by Stripe.
+ * Checks whether a payment method ID is handled by Stripe (STRIPE_* name or STRIPE_APM processor).
+ *
+ * @param {string} paymentMethodID - Payment method ID
+ * @return {boolean} - True if a Stripe payment method
+ */
+function isStripePaymentMethodID(paymentMethodID) {
+    if (!paymentMethodID) {
+        return false;
+    }
+
+    if (/^STRIPE_.+/i.test(paymentMethodID)) {
+        return true;
+    }
+
+    const paymentMethod = require('dw/order/PaymentMgr').getPaymentMethod(paymentMethodID);
+    return !!(paymentMethod && paymentMethod.paymentProcessor && paymentMethod.paymentProcessor.ID === 'STRIPE_APM');
+}
+
+exports.isStripePaymentMethodID = isStripePaymentMethodID;
+
+/**
+ * Checks whether a given payment instrument is handled by Stripe.
  *
  * @param {dw.order.PaymentInstrument} paymentInstrument - Payment instrument to check.
  * @return {boolean} - True if a Stripe payment instrument
  */
 function isStripePaymentInstrument(paymentInstrument) {
-    if (!paymentInstrument || !paymentInstrument.paymentMethod) {
-        return false;
-    }
-
-    const stripePaymentInstrumentRegex = /^STRIPE_.+/i;
-    return stripePaymentInstrumentRegex.test(paymentInstrument.paymentMethod);
+    return !!paymentInstrument && isStripePaymentMethodID(paymentInstrument.paymentMethod);
 }
 
 /**
@@ -78,6 +94,27 @@ exports.removeStripePaymentInstruments = function (lineItemCtnr) {
     }
 };
 
+/**
+ * Gets the order number reserved on a basket.
+ * @param {dw.order.LineItemCtnr} lineItemCtnr - Basket
+ * @return {string|null} - Reserved order number
+ */
+function getBasketOrderNumber(lineItemCtnr) {
+    // Orders and installs without the Basket attribute have none
+    return (lineItemCtnr && 'stripeOrderNumber' in lineItemCtnr.custom && lineItemCtnr.custom.stripeOrderNumber) || null;
+}
+
+/**
+ * Checks that the basket has the stripeOrderNumber attribute (imported metadata).
+ * @param {dw.order.LineItemCtnr} lineItemCtnr - Basket
+ * @return {boolean} - True if the order number can be saved on it
+ */
+function hasBasketOrderNumberAttribute(lineItemCtnr) {
+    // Checks the definition: 'in' on .custom may be false while the attribute has no value
+    return !!lineItemCtnr.describe().getCustomAttributeDefinition('stripeOrderNumber');
+}
+exports.hasBasketOrderNumberAttribute = hasBasketOrderNumberAttribute;
+
 exports.createStripePaymentInstrument = function (lineItemCtnr, paymentMethodId, params) {
     exports.removeStripePaymentInstruments(lineItemCtnr);
 
@@ -98,10 +135,10 @@ exports.createStripePaymentInstrument = function (lineItemCtnr, paymentMethodId,
     const PaymentMgr = require('dw/order/PaymentMgr');
     var processor;
 
-    // for Stripe Payment Element, we create the order before actual confirmation the payment on stripe
-    // so we need to add the Payment processor and transaction details manually
-    if (!paymentTransaction.getPaymentProcessor() && paymentMethodId === 'STRIPE_PAYMENT_ELEMENT') {
-        processor = PaymentMgr.getPaymentMethod('STRIPE_PAYMENT_ELEMENT').getPaymentProcessor();
+    // The order is created before the payment is confirmed on Stripe, so the processor is set here
+    if (!paymentTransaction.getPaymentProcessor()) {
+        var paymentMethod = PaymentMgr.getPaymentMethod(paymentMethodId);
+        processor = paymentMethod && paymentMethod.getPaymentProcessor();
         if (processor) {
             paymentTransaction.setPaymentProcessor(processor);
         }
@@ -118,8 +155,9 @@ exports.createStripePaymentInstrument = function (lineItemCtnr, paymentMethodId,
         paymentTransaction.custom.stripeAccountType = stripeAccountType.value;
     }
 
-    if (session.privacy.stripeOrderNumber) {
-        paymentTransaction.custom.stripeOrderNumber = session.privacy.stripeOrderNumber;
+    var reservedOrderNumber = getBasketOrderNumber(lineItemCtnr) || session.privacy.stripeOrderNumber;
+    if (reservedOrderNumber) {
+        paymentTransaction.custom.stripeOrderNumber = reservedOrderNumber;
     }
 
     if (customer.authenticated && customer.profile && customer.profile.custom.stripeCustomerID) {
@@ -141,48 +179,89 @@ exports.getSiteID = function () {
     return require('dw/system/Site').getCurrent().getID();
 };
 
-exports.getNewStripeOrderNumber = function () {
+/**
+ * Reserves the order number used when the basket's order is created.
+ * @param {dw.order.Basket} [basket] - Basket; the current basket when omitted
+ * @param {string} [preferredNumber] - Number to keep when unused, e.g. the replaced Checkout Session's
+ * @return {string} - Order number
+ */
+exports.getNewStripeOrderNumber = function (basket, preferredNumber) {
     const OrderMgr = require('dw/order/OrderMgr');
-    var stripeOrderNumber = session.privacy.stripeOrderNumber;
+    const lineItemCtnr = basket || require('dw/order/BasketMgr').getCurrentBasket();
+    // A failed order leaves its used number on the reopened basket: the session may hold a newer one
+    var stripeOrderNumber = [preferredNumber, getBasketOrderNumber(lineItemCtnr), session.privacy.stripeOrderNumber]
+        .filter(function (number) { return number && !OrderMgr.getOrder(number); })[0];
 
-    if (!stripeOrderNumber // Order number has not been created yet
-        || OrderMgr.getOrder(stripeOrderNumber) // The created order number has already been used, could happen in case a payment authorization attempt fails.
-    ) {
-        // v1
-        // eslint-disable-next-line no-multi-assign
-        stripeOrderNumber = session.privacy.stripeOrderNumber = OrderMgr.createOrderNo();
+    // Not reserved yet, or every reserved number is used by an order
+    if (!stripeOrderNumber) {
+        stripeOrderNumber = OrderMgr.createOrderNo();
+    }
+
+    session.privacy.stripeOrderNumber = stripeOrderNumber;
+
+    // On the basket for sessionless (headless) requests, in the session for SiteGenesis
+    if (lineItemCtnr && hasBasketOrderNumberAttribute(lineItemCtnr) && lineItemCtnr.custom.stripeOrderNumber !== stripeOrderNumber) {
+        // Also called while the billing template renders: if the write is refused there, the session keeps the number
+        try {
+            require('dw/system/Transaction').wrap(function () {
+                lineItemCtnr.custom.stripeOrderNumber = stripeOrderNumber;
+            });
+        } catch (e) {
+            require('dw/system/Logger').getLogger('Stripe', 'stripe').warn('Order number {0} kept in the session only: {1}', stripeOrderNumber, e.message);
+        }
     }
 
     return stripeOrderNumber;
 };
 
 /**
- * Returns the saved order number. First checks in Stripe's payment instrument
- * of the given line item container, then falls back to the value stored in session.
- *
- * @param {dw.order.LineItemCtnr} lineItemCtnr - Line item container to check
- * @return {string} - Saved Order number
+ * Gets the unused order number reserved for a basket: on the basket, its Stripe instrument, or the session.
+ * @param {dw.order.LineItemCtnr} lineItemCtnr - Basket
+ * @return {string|null} - Order number, or null to let createOrder assign one
  */
 function getSavedStripeOrderNumber(lineItemCtnr) {
-    var stripeOrderNumber = null;
+    const OrderMgr = require('dw/order/OrderMgr');
+    const stripePaymentInstrument = lineItemCtnr ? getStripePaymentInstrument(lineItemCtnr) : null;
+    const paymentTransaction = stripePaymentInstrument ? stripePaymentInstrument.paymentTransaction : null;
 
-    if (lineItemCtnr) {
-        const stripePaymentInstrument = getStripePaymentInstrument(lineItemCtnr);
+    // The instrument keeps its number when a failed order reopens the basket
+    const candidates = [
+        getBasketOrderNumber(lineItemCtnr),
+        paymentTransaction && 'stripeOrderNumber' in paymentTransaction.custom ? paymentTransaction.custom.stripeOrderNumber : null,
+        session.privacy.stripeOrderNumber
+    ];
 
-        if (stripePaymentInstrument) {
-            const paymentTransaction = stripePaymentInstrument.paymentTransaction;
-            if ('stripeOrderNumber' in paymentTransaction.custom) {
-                stripeOrderNumber = paymentTransaction.custom.stripeOrderNumber;
-            }
+    for (let i = 0; i < candidates.length; i++) {
+        if (candidates[i] && !OrderMgr.getOrder(candidates[i])) {
+            return candidates[i];
         }
     }
 
-    if (!stripeOrderNumber) {
-        stripeOrderNumber = session.privacy.stripeOrderNumber;
+    return null;
+}
+
+/**
+ * Gets the Stripe customer ID of a registered customer, creating the Stripe customer when needed.
+ * @param {dw.customer.Customer} shopper - Customer
+ * @return {string|null} - Stripe customer ID, or null for guests
+ */
+exports.getStripeCustomerId = function (shopper) {
+    if (!shopper || !shopper.authenticated || !shopper.profile || !shopper.profile.email) {
+        return null;
     }
 
-    return stripeOrderNumber;
-}
+    const profile = shopper.profile;
+    if (!profile.custom.stripeCustomerID) {
+        const newStripeCustomerPayload = exports.getNewStripeCustomerPayload(profile.email, profile.firstName + ' ' + profile.lastName);
+        const newStripeCustomer = exports.createStripeCustomer(newStripeCustomerPayload, 'customer', profile.customerNo);
+
+        require('dw/system/Transaction').wrap(function () {
+            profile.custom.stripeCustomerID = newStripeCustomer.id;
+        });
+    }
+
+    return profile.custom.stripeCustomerID;
+};
 
 /**
  * Sums the gift certificate redemptions of a basket or order.
@@ -267,9 +346,14 @@ exports.linkPaymentIntentToOrder = function (order, paymentIntent, paymentInstru
             order.custom.stripeCheckoutSessionID = '';
         }
 
-        if (paymentIntent.charges && paymentIntent.charges.data && paymentIntent.charges.data.length > 0 && paymentIntent.charges.data[0].outcome) {
-            order.custom.stripeRiskLevel = paymentIntent.charges.data[0].outcome.risk_level;
-            order.custom.stripeRiskScore = paymentIntent.charges.data[0].outcome.risk_score;
+        // Set only when the Payment Intent was created with expand: ['latest_charge']
+        var latestCharge = paymentIntent.latest_charge;
+        var outcome = (latestCharge && typeof latestCharge === 'object') ? latestCharge.outcome : null;
+        if (outcome && !empty(outcome.risk_level)) {
+            order.custom.stripeRiskLevel = outcome.risk_level;
+        }
+        if (outcome && outcome.risk_score !== null && outcome.risk_score !== undefined) {
+            order.custom.stripeRiskScore = String(outcome.risk_score); // string attribute
         }
 
         paymentTransaction.setTransactionID(paymentIntent.id);
@@ -369,6 +453,30 @@ exports.savePaymentMethodDetails = function (paymentInstrument, paymentMethodDet
     } catch (e) {
         stripePaymentsHelper.LogStripeErrorMessage('savePaymentMethodDetails: could not save stripePaymentMethodType (is the metadata imported?): ' + e.message);
     }
+};
+
+/**
+ * Describes how a Stripe instrument was paid, e.g. 'Visa ending in 4242 (Apple Pay)' or 'Pay with iDEAL'.
+ * @param {dw.order.PaymentInstrument} paymentInstrument - Payment instrument
+ * @returns {string|null} - Summary, or null when no Stripe details are saved
+ */
+exports.getPaymentMethodSummary = function (paymentInstrument) {
+    var type = paymentInstrument && paymentInstrument.custom.stripePaymentMethodType;
+    if (!type) {
+        return null;
+    }
+
+    var Resource = require('dw/web/Resource');
+    var typeName = Resource.msg('payment.method.type.' + type, 'stripe', type);
+    var lastFour = paymentInstrument.creditCardNumberLastDigits;
+    if (!lastFour) {
+        return Resource.msg('payment.pay.with', 'stripe', null) + ' ' + typeName;
+    }
+
+    var brand = paymentInstrument.creditCardType || '';
+    var summary = (brand ? brand.charAt(0).toUpperCase() + brand.slice(1) + ' ' : '')
+        + Resource.msgf('payment.card.ending', 'stripe', null, lastFour);
+    return type === 'card' ? summary : summary + ' ' + Resource.msgf('payment.card.wallet', 'stripe', null, typeName);
 };
 
 exports.getStripeOrderDetails = function (basket) {
@@ -477,6 +585,27 @@ exports.getStripeOrderDetails = function (basket) {
     };
 };
 
+/**
+ * Copies the name and address chosen in the Express Checkout wallet to a basket address.
+ * @param {dw.order.OrderAddress} orderAddress - Basket shipping or billing address
+ * @param {Object} walletAddress - Stripe address (line1, line2, city, postal_code, state, country)
+ * @param {string} fullName - Name from the wallet
+ */
+exports.setWalletAddress = function (orderAddress, walletAddress, fullName) {
+    // First word as first name, the rest as last name, so multi-word last names are kept
+    var nameParts = String(fullName || '').trim().split(/\s+/);
+
+    orderAddress.setFirstName(nameParts.shift() || '');
+    orderAddress.setLastName(nameParts.join(' '));
+    orderAddress.setAddress1(walletAddress.line1);
+    // Wallets such as Link leave out an empty line 2
+    orderAddress.setAddress2(walletAddress.line2 || null);
+    orderAddress.setCity(walletAddress.city);
+    orderAddress.setPostalCode(walletAddress.postal_code);
+    orderAddress.setCountryCode(walletAddress.country);
+    orderAddress.setStateCode(walletAddress.state || null);
+};
+
 exports.getShippingOptionsSFRA = function (params) {
     var Transaction = require('dw/system/Transaction');
     var BasketMgr = require('dw/order/BasketMgr');
@@ -492,9 +621,6 @@ exports.getShippingOptionsSFRA = function (params) {
     if (params.shippingAddress) {
 
         var stripeShippingAddress = JSON.parse(params.shippingAddress);
-        var shippingName = params.shippingName.split(' ');
-        var shippingFirstName = shippingName[0];
-        var shippingLastname = shippingName[1];
         var shipment = currentBasket.defaultShipment;
 
         // Rates follow the address selected in the wallet, also when the basket has one (rolled back below)
@@ -504,14 +630,7 @@ exports.getShippingOptionsSFRA = function (params) {
                 shippingAddress = shipment.createShippingAddress();
             }
 
-            shippingAddress.setFirstName(shippingFirstName);
-            shippingAddress.setLastName(shippingLastname);
-            shippingAddress.setAddress1(stripeShippingAddress.line1);
-            shippingAddress.setAddress2(stripeShippingAddress.line2);
-            shippingAddress.setCity(stripeShippingAddress.city);
-            shippingAddress.setPostalCode(stripeShippingAddress.postal_code);
-            shippingAddress.setCountryCode(stripeShippingAddress.country);
-            shippingAddress.setStateCode(stripeShippingAddress.state || null);
+            exports.setWalletAddress(shippingAddress, stripeShippingAddress, params.shippingName);
 
             if (!shippingAddress.phone) {
                 shippingAddress.setPhone(params.phone);
@@ -655,6 +774,49 @@ exports.getSiteLocale = function () {
     return supportedRegionLocales.indexOf(stripeLocale) !== -1
         ? stripeLocale
         : stripeLocale.split('-')[0].toLowerCase();
+};
+
+/**
+ * Builds the payload of a new Stripe Customer.
+ * @param {string} email - Customer email
+ * @param {string} name - Customer name
+ * @returns {Object} - Customer create payload
+ */
+exports.getNewStripeCustomerPayload = function (email, name) {
+    var payload = { email: email, name: name };
+    var locale = exports.getSiteLocale();
+
+    // Language of the emails Stripe sends to the customer
+    if (locale !== 'auto') {
+        payload.preferred_locales = [locale];
+    }
+
+    return payload;
+};
+
+/**
+ * Creates a Stripe Customer; created again without preferred_locales if Stripe rejects the locale.
+ * @param {Object} payload - Result of getNewStripeCustomerPayload
+ * @param {string} keyPrefix - Idempotency key prefix
+ * @param {string} keyIdentity - Customer or order number
+ * @returns {Object} - Stripe Customer
+ */
+exports.createStripeCustomer = function (payload, keyPrefix, keyIdentity) {
+    const stripeService = require('*/cartridge/scripts/stripe/services/stripeService');
+    const idempotencyHelper = require('*/cartridge/scripts/stripe/helpers/idempotencyHelper');
+
+    try {
+        return stripeService.customers.create(payload, idempotencyHelper.buildKey(keyPrefix, keyIdentity, payload));
+    } catch (e) {
+        // Stripe does not document which locales it accepts: the customer matters more than the email language
+        if (!payload.preferred_locales || String(e.callResult && e.callResult.errorMessage).indexOf('preferred_locales') === -1) {
+            throw e;
+        }
+
+        require('dw/system/Logger').getLogger('Stripe', 'stripe').warn('Stripe rejected preferred_locales {0}: {1}', payload.preferred_locales.join(','), e.message);
+        const fallbackPayload = { email: payload.email, name: payload.name };
+        return stripeService.customers.create(fallbackPayload, idempotencyHelper.buildKey(keyPrefix, keyIdentity, fallbackPayload));
+    }
 };
 
 exports.isBasketPaymentIntentValid = function () {
@@ -813,6 +975,21 @@ exports.getBankTransferPaymentMethodOptions =  function(billingAddress) {
 }
 
 /**
+ * Marks an order whose fraud hook returned 'flag'; the webhook job places it as not confirmed.
+ * @param {dw.order.Order} order - Created order
+ */
+exports.flagOrderForFraudReview = function (order) {
+    require('dw/system/Transaction').wrap(function () {
+        order.addNote('Fraud Detection', 'app.fraud.detection returned flag: the order will be placed as not confirmed');
+        try {
+            order.custom.stripeFraudFlagged = true; // eslint-disable-line no-param-reassign
+        } catch (e) {
+            require('dw/system/Logger').getLogger('Stripe', 'stripe').warn('Could not set stripeFraudFlagged on order {0} (is the metadata imported?): {1}', order.orderNo, e.message);
+        }
+    });
+};
+
+/**
  * Cancels the open Payment Intent of a Bank Transfer order.
  * @param {dw.order.Order} order - Failed or cancelled order
  * @param {string} [paymentIntentId] - Defaults to the Payment Intent stored on the order
@@ -876,12 +1053,97 @@ function getCheckoutSessionLineItems(basketDetails) {
     }];
 }
 
+// A reused session must stay open long enough for the shopper to pay
+var CHECKOUT_SESSION_MIN_LIFETIME = 30 * 60 * 1000;
+
 /**
- * Creates a Checkout Session for the basket.
+ * Builds the return_url of a Checkout Session.
+ * @param {string} [returnUrl] - Return page; defaults to StripePaymentsAPM-HandleAPM
+ * @return {string} - return_url with the session ID placeholder
+ */
+function getCheckoutSessionReturnUrl(returnUrl) {
+    const returnPage = returnUrl || dw.web.URLUtils.https('StripePaymentsAPM-HandleAPM').toString();
+    // The query string must come before a #fragment, which browsers don't send
+    const hashIndex = returnPage.indexOf('#');
+    const page = hashIndex === -1 ? returnPage : returnPage.substring(0, hashIndex);
+    const fragment = hashIndex === -1 ? '' : returnPage.substring(hashIndex);
+    // Stripe fills in the session ID so the return page can check the session status
+    return page + (page.indexOf('?') === -1 ? '?' : '&') + 'session_id={CHECKOUT_SESSION_ID}' + fragment;
+}
+
+/**
+ * Gets the Stripe customer of the current shopper's Checkout Session.
+ * @return {string|null} - Stripe customer ID of a registered shopper, or null
+ */
+function getCheckoutSessionCustomerId() {
+    return customer.authenticated && customer.profile && customer.profile.custom.stripeCustomerID
+        ? customer.profile.custom.stripeCustomerID : null;
+}
+
+/**
+ * Updates the basket's open Checkout Session to the basket's current line items.
  * @param {dw.order.Basket} basket - Current basket
+ * @param {string} [returnUrl] - Return page of the session
+ * @return {Object|null} - Updated Checkout Session, or null when a new session is needed
+ */
+exports.updateCheckoutSession = function (basket, returnUrl) {
+    const sessionId = basket.custom.stripeCheckoutSessionID;
+    if (!sessionId) {
+        return null;
+    }
+
+    const stripeService = require('*/cartridge/scripts/stripe/services/stripeService');
+    var checkoutSession;
+    try {
+        checkoutSession = stripeService.checkoutSessions.retrieve(sessionId);
+    } catch (e) {
+        return null;
+    }
+
+    const basketDetails = exports.getStripeOrderDetails(basket);
+    const conversion = checkoutSession.currency_conversion;
+    const sessionCurrency = String(conversion ? conversion.source_currency : checkoutSession.currency).toLowerCase();
+    const orderNumber = checkoutSession.metadata ? checkoutSession.metadata.order_id : null;
+
+    // Currency, customer and return_url can't be updated; a failed order used the session's number
+    if (checkoutSession.status !== 'open'
+        || sessionCurrency !== basketDetails.currency
+        || (checkoutSession.customer || null) !== getCheckoutSessionCustomerId()
+        || checkoutSession.return_url !== getCheckoutSessionReturnUrl(returnUrl)
+        || (checkoutSession.expires_at * 1000) - Date.now() < CHECKOUT_SESSION_MIN_LIFETIME
+        || !orderNumber || require('dw/order/OrderMgr').getOrder(orderNumber)) {
+        return null;
+    }
+
+    try {
+        // The whole list is sent: items not listed are removed from the session
+        checkoutSession = stripeService.checkoutSessions.update(sessionId, {
+            line_items: getCheckoutSessionLineItems(basketDetails)
+        });
+    } catch (e) {
+        // e.g. an API version without line item updates
+        require('dw/system/Logger').getLogger('Stripe', 'stripe').warn('Checkout Session {0} not updated, a new one is created: {1}', sessionId, e.message);
+        return null;
+    }
+
+    // Keeps the session's number on the basket and in the session for createOrder
+    exports.getNewStripeOrderNumber(basket, orderNumber);
+    return checkoutSession;
+};
+
+/**
+ * Gets the basket's Checkout Session: its open session updated to the basket, or a new one.
+ * @param {dw.order.Basket} basket - Current basket
+ * @param {string} [returnUrl] - Return page; defaults to StripePaymentsAPM-HandleAPM
  * @return {string} - Checkout Session client secret
  */
-exports.createCheckoutSession = function (basket) {
+exports.createCheckoutSession = function (basket, returnUrl) {
+    // Same session: the order number and the shopper's input are kept, and no session is expired
+    var openSession = exports.updateCheckoutSession(basket, returnUrl);
+    if (openSession && openSession.client_secret) {
+        return openSession.client_secret;
+    }
+
     const Transaction = require('dw/system/Transaction');
     const stripeService = require('*/cartridge/scripts/stripe/services/stripeService');
     const site = dw.system.Site.getCurrent();
@@ -889,15 +1151,26 @@ exports.createCheckoutSession = function (basket) {
 
     var basketDetails = exports.getStripeOrderDetails(basket);
 
+    // The basket's previous session can no longer be submitted (the basket points to the new one): expire it
+    // and keep its order number, which Stripe already carries
+    var previousSession = null;
+    if (basket.custom.stripeCheckoutSessionID) {
+        try {
+            previousSession = stripeService.checkoutSessions.expire(basket.custom.stripeCheckoutSessionID);
+        } catch (e) {
+            // Already complete or expired (e.g. by a failed order)
+        }
+    }
+    const previousOrderNumber = previousSession && previousSession.metadata ? previousSession.metadata.order_id : null;
+
     // Order number reserved on the billing page, used when the order is created
-    const orderMetadata = { order_id: exports.getNewStripeOrderNumber(), site_id: site.getID() };
+    const orderMetadata = { order_id: exports.getNewStripeOrderNumber(basket, previousOrderNumber), site_id: site.getID() };
 
     var createCheckoutSessionPayload = {
         ui_mode: 'elements',
         mode: 'payment',
         line_items: getCheckoutSessionLineItems(basketDetails),
-        // Stripe fills in the session ID so HandleAPM can check the session status
-        return_url: dw.web.URLUtils.https('StripePaymentsAPM-HandleAPM').toString() + '?session_id={CHECKOUT_SESSION_ID}',
+        return_url: getCheckoutSessionReturnUrl(returnUrl),
         payment_intent_data: {
             capture_method: stripeChargeCapture ? 'automatic' : 'manual',
             metadata: orderMetadata
@@ -906,11 +1179,23 @@ exports.createCheckoutSession = function (basket) {
         adaptive_pricing: { enabled: true }
     };
 
-    if (customer.authenticated && customer.profile && customer.profile.custom.stripeCustomerID) {
-        createCheckoutSessionPayload.customer = customer.profile.custom.stripeCustomerID;
+    const stripeCustomerId = getCheckoutSessionCustomerId();
+    if (stripeCustomerId) {
+        createCheckoutSessionPayload.customer = stripeCustomerId;
     }
 
-    const checkoutSession = stripeService.checkoutSessions.create(createCheckoutSessionPayload);
+    var checkoutSession;
+    try {
+        checkoutSession = stripeService.checkoutSessions.create(createCheckoutSessionPayload);
+    } catch (e) {
+        // The previous session was expired above: the basket stops accepting it (session_changed, no order)
+        if (basket.custom.stripeCheckoutSessionID) {
+            Transaction.wrap(function () {
+                basket.custom.stripeCheckoutSessionID = null; // eslint-disable-line no-param-reassign
+            });
+        }
+        throw e;
+    }
 
     Transaction.wrap(function () {
         basket.custom.stripeCheckoutSessionID = checkoutSession.id;

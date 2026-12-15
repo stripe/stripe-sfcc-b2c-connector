@@ -13,6 +13,10 @@
             continueUrl = window.localStorage.getItem('stripe_pe_continueurl');
             orderId = window.localStorage.getItem('stripe_pe_orderid');
             orderToken = window.localStorage.getItem('stripe_pe_ordertoken');
+            // Read once: the order token must not outlive the checkout
+            window.localStorage.removeItem('stripe_pe_continueurl');
+            window.localStorage.removeItem('stripe_pe_orderid');
+            window.localStorage.removeItem('stripe_pe_ordertoken');
         } catch (e) {
             // Storage blocked: the order details were not kept
         }
